@@ -15,7 +15,9 @@ env:
 
 jobs:
   build:
-    runs-on: macos-26
+    # Intel Macs, which build for Apple silicon just as well and are seldom
+    # all taken: a job that waits too long for a Mac is dropped.
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -26,11 +28,12 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           test "$GITHUB_REF_NAME" = "v$version" || { echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
 
-      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - run: rustup toolchain install stable --profile minimal --no-self-update --target aarch64-apple-darwin && rustup default stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - run: cargo test --locked --workspace --lib --bins
+      # The rest needs ONNX Runtime for the Mac it runs on, not the one it is for.
+      - run: cargo test --locked -p stoop-core -p stoop-platform -p stoop-web -p stoop-mcp --lib
 
       # With a Developer ID certificate among the repository's secrets, the
       # app is signed and notarized; without, it is signed ad hoc.

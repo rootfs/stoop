@@ -15,12 +15,14 @@ identity="${STOOP_SIGNING_IDENTITY:--}"
 cd "$root"
 
 version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "stoop"))')"
-export MACOSX_DEPLOYMENT_TARGET=14.0
-
 command -v cargo-packager >/dev/null || cargo install --locked cargo-packager
-cargo packager -q -p stoop --formats app
+
+# For Apple silicon, whichever Mac it is built on.
+export CARGO_BUILD_TARGET=aarch64-apple-darwin MACOSX_DEPLOYMENT_TARGET=14.0
+cargo packager -q -p stoop --formats app --target "$CARGO_BUILD_TARGET" --binaries-dir "$root/target/$CARGO_BUILD_TARGET/release"
 
 app="$root/target/packager/Stoop.app"
+[[ "$(lipo -archs "$app/Contents/MacOS/stoop")" == arm64 ]]
 stamp=--timestamp
 [[ "$identity" == - ]] && stamp=--timestamp=none
 codesign --force --options runtime "$stamp" --entitlements "$root/macos/entitlements.plist" --sign "$identity" "$app"
