@@ -27,6 +27,12 @@ impl Doze {
     pub fn called(&self, said: &str) -> Option<String> {
         after(&self.phrase, said)
     }
+    /// The same for someone who is still talking. Their last word may be
+    /// half said, and a recogniser that knows the phrase makes "Hey, sto…"
+    /// into it, so the phrase counts once another word has followed.
+    pub fn called_so_far(&self, said: &str) -> Option<String> {
+        self.called(said).filter(|rest| rest.contains(char::is_alphanumeric))
+    }
 }
 
 /// Words people begin a call with, and recognisers take for one another.
@@ -99,6 +105,16 @@ mod tests {
         ] {
             assert_eq!(d.called(said).as_deref(), Some(rest), "{said}");
         }
+    }
+
+    #[test]
+    fn a_word_that_may_be_half_said_does_not_wake_it() {
+        let d = Doze::new("Hey Stoop", true);
+        for said in ["Hey Stoop.", "Hey, Stoop", "So I told him. Hey Stoop…"] {
+            assert_eq!(d.called_so_far(said), None, "{said}");
+            assert!(d.called(said).is_some(), "it is the phrase once they are done: {said}");
+        }
+        assert_eq!(d.called_so_far("Hey Stoop, what").as_deref(), Some("what"));
     }
 
     #[test]
