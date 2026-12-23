@@ -85,7 +85,8 @@ fn err(tool: &str, reason: impl Into<String>) -> ToolError {
 }
 
 const TARGET_SCHEMA_DESC: &str =
-    "An element id from the screen outline such as \"e12\" (preferred), or {\"x\":..,\"y\":..} in screenshot pixels.";
+    "What is written on the element, such as \"Save\", or button \"Save\" to be exact: it is found on the screen of that moment and \
+waited for. Or its id from the latest outline, such as \"e12\", when names are not enough, or {\"x\":..,\"y\":..} in screenshot pixels.";
 
 fn target_schema() -> Value {
     json!({
@@ -170,7 +171,7 @@ reword or remove them. find is copied exactly from the text and must be there on
         spec(
             "switch",
             "Bring one of the listed windows, such as \"w2\", and its app to the front, to work in it.",
-            json!({ "window": { "type": "string" } }),
+            json!({ "window": { "type": "string", "description": "Its id, or its app or title." } }),
             &["window"],
         ),
         spec(
@@ -188,8 +189,11 @@ reword or remove them. find is copied exactly from the text and must be there on
         spec(
             "wait",
             "Wait for the screen to change (for a page or app to load).",
-            json!({ "seconds": { "type": "number", "minimum": 0.1, "maximum": 10 } }),
-            &["seconds"],
+            json!({
+                "seconds": { "type": "number", "minimum": 0.1, "maximum": 10 },
+                "for": { "type": "string", "description": "Words to wait for on the screen, for as long as 10 seconds." }
+            }),
+            &[],
         ),
         spec(
             "plan",

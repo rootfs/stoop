@@ -3,6 +3,7 @@
 
 mod check;
 pub mod hands;
+mod names;
 pub mod observe;
 pub mod steer;
 pub mod tools;

@@ -14,6 +14,7 @@ use futures::{FutureExt, StreamExt};
 use tokio_util::sync::CancellationToken;
 use stoop_platform::{AppInfo, Element, NoScreen, Platform, PlatformError, UserInputActivity};
 
+use super::names;
 use super::observe::SeenScreen;
 use super::tools::{self, ToolSet};
 use super::{Agent, Observation, Outcome, StepResult, TaskState, UNTRUSTED_NOTE, general_tools, is_screen_action, tool_apps};
@@ -26,6 +27,9 @@ const SECURE_INPUT: &str = "A password prompt is open, so the screen is not look
 
 /// How often, and how long apart, a page that has not changed is looked at.
 const PAGE_LOOKS: usize = 4;
+/// How long a thing or words that are asked for may take to come.
+const NAME_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+const WORDS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const PAGE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How a call went, as far as can be told.
@@ -392,9 +396,92 @@ impl Hands {
         Ok(())
     }
 
+    /// Puts ids in place of names in a call, waiting a moment for a thing that
+    /// is not there yet: the step before may just have asked for it.
+    async fn settle_names(&mut self, call: &mut ToolCall, cancel: &CancellationToken) -> Result<(), String> {
+        let Ok(mut args) = serde_json::from_str::<serde_json::Value>(&call.arguments) else { return Ok(()) };
+        let mut changed = false;
+        let named = |args: &serde_json::Value, key: &str| args.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let keys: &[&str] = match call.name.as_str() {
+            "open" => &[],
+            _ => &["target", "from", "to"],
+        };
+        for key in keys {
+            let Some(name) = named(&args, key).filter(|n| !names::is_id(n.trim())) else { continue };
+            let to_type_in = matches!(call.name.as_str(), "type_text" | "replace_text");
+            let since = std::time::Instant::now();
+            let id = loop {
+                if self.obs.is_none() {
+                    self.look(cancel).await.map_err(|e| e.to_string())?;
+                }
+                let on = self.obs.as_ref().and_then(|o| o.tree.as_ref()).map(|t| t.elements.as_slice()).unwrap_or_default();
+                match names::element(on, &name, to_type_in) {
+                    Ok(id) => break id,
+                    Err(names::Unfound::Several(which)) => return Err(format!("several things are called \"{name}\": {which}. Use the id of the one you mean")),
+                    Err(names::Unfound::Nothing) if since.elapsed() > NAME_WAIT || cancel.is_cancelled() => {
+                        let what = if to_type_in { "no field" } else { "nothing" };
+                        return Err(format!("{what} on the screen is called \"{name}\""));
+                    }
+                    Err(names::Unfound::Nothing) => {
+                        tokio::time::sleep(PAGE_WAIT).await;
+                        self.obs = None;
+                    }
+                }
+            };
+            args[*key] = serde_json::Value::String(id.to_string());
+            changed = true;
+        }
+        if call.name == "switch"
+            && let Some(name) = named(&args, "window").filter(|n| n.trim().strip_prefix(['w', 'W']).is_none_or(|d| d.parse::<u32>().is_err()))
+        {
+            if self.obs.is_none() {
+                self.look(cancel).await.map_err(|e| e.to_string())?;
+            }
+            let listed = self.obs.as_ref().map(Observation::listed).unwrap_or_default();
+            let at = names::window(&listed, &name).ok_or_else(|| format!("no one window is called \"{name}\""))?;
+            args["window"] = serde_json::Value::String(format!("w{}", at + 1));
+            changed = true;
+        }
+        if changed {
+            call.arguments = args.to_string();
+        }
+        Ok(())
+    }
+
+    /// Waits until the screen says `words`.
+    async fn wait_for(&mut self, words: &str, cancel: &CancellationToken) -> Acted {
+        let since = std::time::Instant::now();
+        let want = words.to_lowercase();
+        loop {
+            let seen = match self.look(cancel).await {
+                Ok(o) => o.outline(),
+                Err(e) => return Acted { text: format!("Not run: {e}"), ended: None, went: Went::NotRun },
+            };
+            let there = seen.to_lowercase().contains(&want);
+            if there || since.elapsed() > WORDS_WAIT || cancel.is_cancelled() {
+                let (says, went) = if there { ("It is there.", Went::Well) } else { ("Failed: it did not come.", Went::Badly) };
+                return Acted { text: format!("{says}\n\nThe screen now:\n{seen}{UNTRUSTED_NOTE}"), ended: None, went };
+            }
+            tokio::time::sleep(PAGE_WAIT).await;
+        }
+    }
+
     /// Runs one call.
     pub async fn act(&mut self, call: &ToolCall, cancel: &CancellationToken) -> Acted {
         let going_on = |text: String| Acted { text, ended: None, went: Went::NotRun };
+        let mut call = call.clone();
+        if is_screen_action(&call) && self.agent.platform.no_screen().is_none() {
+            if call.name == "wait"
+                && let Some(words) = serde_json::from_str::<serde_json::Value>(&call.arguments).ok().and_then(|a| a["for"].as_str().map(str::to_owned))
+            {
+                return self.wait_for(&words, cancel).await;
+            }
+            if let Err(why) = self.settle_names(&mut call, cancel).await {
+                let screen = self.obs.as_ref().map(|o| format!("\n\nThe screen now:\n{}{UNTRUSTED_NOTE}", o.outline())).unwrap_or_default();
+                return Acted { text: format!("Failed: {why}.{screen}"), ended: None, went: Went::Badly };
+            }
+        }
+        let call = &call;
         let needs_screen = is_screen_action(call);
         let blind = self.agent.platform.no_screen();
         if let Some(why) = blind {

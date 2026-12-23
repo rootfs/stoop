@@ -2200,6 +2200,35 @@ async fn a_private_app_is_there_but_neither_its_titles_nor_its_dialogs_are_told(
 }
 
 #[tokio::test]
+async fn a_thing_can_be_named_and_is_waited_for() {
+    let cancel = CancellationToken::new();
+    let r = rig(vec![], Effect::Edit, true, mail_tree(vec![]));
+    let world = r.world.clone();
+    let mut h = Hands::new(r.agent).await;
+    h.begin("send it");
+    let a = h.act(&call("click", r#"{"target":"send"}"#), &cancel).await;
+    assert_eq!(world.executed(), ["perform e1 Press"], "{}", a.text);
+
+    // The step before has asked for it, and it is on its way.
+    let mut later = mail_tree(vec![]);
+    later.elements.push(element(9, "button", "Send anyway", false, None));
+    let w = world.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        *w.tree.lock().unwrap() = Some(later);
+    });
+    let a = h.act(&call("click", r#"{"target":"Send anyway"}"#), &cancel).await;
+    assert_eq!(world.executed().last().unwrap(), "perform e9 Press", "{}", a.text);
+    let a = h.act(&call("wait", r#"{"for":"send ANYWAY"}"#), &cancel).await;
+    assert!(a.went == Went::Well && a.text.starts_with("It is there."), "{}", a.text);
+
+    let done = world.executed().len();
+    let a = h.act(&call("click", r#"{"target":"Archive"}"#), &cancel).await;
+    assert!(a.went == Went::Badly && a.text.starts_with("Failed: nothing on the screen is called \"Archive\".") && a.text.contains("Send anyway"), "{}", a.text);
+    assert_eq!(world.executed().len(), done);
+}
+
+#[tokio::test]
 async fn hands_are_stopped_by_the_same_gate_and_the_same_user() {
     let cancel = CancellationToken::new();
     let r = rig(vec![], Effect::Send, false, mail_tree(vec![]));
