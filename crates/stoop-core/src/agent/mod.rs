@@ -883,6 +883,8 @@ if it fits this step. If none does, make the screen action again and it will run
         // may be the user's, when a new one was meant.
         if let Tool::TypeText { target, .. } = &tool
             && let Some(e) = obs.writes_into(*target)
+            // Whoever has just selected all of it means to replace it.
+            && !trajectory.last().is_some_and(|did| did.starts_with("press cmd+a "))
             && state.writing_in.insert(obs.front_window())
             && let Some(text) = e.value.as_ref().filter(|v| !v.trim().is_empty())
         {

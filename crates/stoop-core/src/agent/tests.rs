@@ -1259,6 +1259,10 @@ async fn typing_into_a_document_that_already_has_text_is_questioned_once() {
     assert!(!latest_result(&seen[2]).contains("already holds"));
     let typed = |r: &Rig| r.world.executed().iter().filter(|e| e.contains("Three facts")).count();
     assert_eq!(typed(&r), 1);
+    let all = || ("", vec![call("press", r#"{"keys":["cmd","a"]}"#)]);
+    let r = rig(vec![all(), write("e7")], Effect::Edit, true, mail_tree(vec![doc("Packing list: boots")]));
+    run(&r, "replace the text with three facts").await;
+    assert_eq!(typed(&r), 1, "all of it was selected first, to be replaced");
     let r = rig(vec![write("e7")], Effect::Edit, true, mail_tree(vec![doc("")]));
     run(&r, "write three facts").await;
     assert_eq!(typed(&r), 1, "an empty document is written in at once");
