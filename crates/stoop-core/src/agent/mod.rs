@@ -1460,7 +1460,11 @@ is what you mean, make the click again and it will run.",
         let capture = async {
             match self.platform.screen() {
                 Some(s) => match pictured {
-                    Some(pids) => s.capture_apps(CaptureTarget::FrontmostDisplay, self.config.max_screenshot_side, pids).await.map(Some),
+                    // Without such a picture there is still the outline.
+                    Some(pids) => match s.capture_apps(CaptureTarget::FrontmostDisplay, self.config.max_screenshot_side, pids).await {
+                        Err(PlatformError::Unsupported(_)) => Ok(None),
+                        r => r.map(Some),
+                    },
                     None => s.capture(CaptureTarget::FrontmostDisplay, self.config.max_screenshot_side).await.map(Some),
                 },
                 None => Ok(None),

@@ -453,8 +453,11 @@ async fn a_spoken_conversation_that_can_be_cut_into_and_added_to() {
 
     // Asleep, it lets people talk, and wakes to its name with the question.
     let from = log.lock().unwrap().len();
-    wire.speak(&speech["chatter"]);
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // STOOP_NO_CHATTER leaves this scene out, to measure the others.
+    if std::env::var_os("STOOP_NO_CHATTER").is_none() {
+        wire.speak(&speech["chatter"]);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
     assert_eq!(log.lock().unwrap().len(), from, "it took part in someone else's conversation");
     let (_, end) = wire.speak(&speech["call"]);
     let (i, woke, _) = wait_for(&log, from, 20, |e| matches!(e, TalkEvent::Woken)).await.expect("it slept on");
