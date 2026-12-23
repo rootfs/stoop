@@ -1298,7 +1298,7 @@ mod tests {
                 model: "tts".into(),
                 voice: None,
                 language: "en".into(),
-                expressive_tags: false,
+                expressive_tags: false, style: String::new(),
             };
             Self::start_with(SpeechOutput::Tts {
                 tts: Arc::new(ToneTts),
@@ -1579,7 +1579,7 @@ mod tests {
             model: "tts".into(),
             voice: None,
             language: "en".into(),
-            expressive_tags: false,
+            expressive_tags: false, style: String::new(),
         };
         let mut rig = Rig::start_with(SpeechOutput::Tts {
             tts: Arc::new(ToneTts),

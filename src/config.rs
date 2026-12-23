@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use stoop_app::speech::{EngineKind, ORDER, VoiceServer};
 use stoop_core::safety::Checks;
 
 pub const AGENT: &str = "stoop";
@@ -82,8 +83,14 @@ pub struct Config {
     pub model: String,
     /// How long it thinks first: "low" answers soonest. Few models take "none".
     pub effort: Option<String>,
-    /// Where the server for hearing and speaking listens, on this Mac.
-    pub server_port: u16,
+    /// What it hears and speaks with, the first choice first: "stoop" (inside
+    /// the app), "server" (one of your own) and "mac" (the plain voice of macOS).
+    /// The next one steps in for one that is missing or fails.
+    pub speech: Vec<EngineKind>,
+    /// A server with OpenAI's API for speech. It gets what you say.
+    pub server: VoiceServer,
+    /// The port of such a server on this Mac, as it was once set.
+    pub server_port: Option<u16>,
     /// Apps and sites that are not shown to a remote model.
     pub private: Vec<String>,
     /// More of the CLI's tools to use, such as "web" or the name of one of
@@ -116,7 +123,9 @@ impl Default for Config {
             copilot: "copilot".into(),
             model: "gpt-6.2-sol".into(),
             effort: Some("low".into()),
-            server_port: 8000,
+            speech: ORDER.to_vec(),
+            server: VoiceServer::default(),
+            server_port: None,
             private: PRIVATE.iter().map(|&p| p.into()).collect(),
             tools: Vec::new(),
             safety: Checks::Full,
@@ -194,6 +203,15 @@ impl Config {
         }
     }
 
+    /// The voice server that is set up, if any.
+    pub fn voice_server(&self) -> VoiceServer {
+        let mut server = self.server.clone();
+        if let (true, Some(port)) = (server.url.is_empty(), self.server_port) {
+            server.url = format!("http://127.0.0.1:{port}/v1");
+        }
+        server
+    }
+
     /// The folder the CLI works in, with the agent's definition, which also
     /// says which tools it has.
     pub fn workspace(&self, hands: &str) -> Result<PathBuf> {
@@ -232,6 +250,11 @@ mod tests {
         assert!(c.definition("mac").contains("tools: [\"mac/*\",\"web\"]\n"));
         assert!(toml::from_str::<Config>("privat = []").is_err(), "a misspelt setting is not passed over");
         let example: Config = toml::from_str(include_str!("../config.example.toml")).expect("the example is valid");
+        assert!(example.voice_server().url.is_empty(), "nothing is sent anywhere unless it is set up");
+        let old: Config = toml::from_str("server_port = 8000").expect("still valid");
+        assert_eq!(old.voice_server().url, "http://127.0.0.1:8000/v1");
+        let own = "[server]\nurl = \"https://voice.example.com/v1\"\nvoice = \"marin\"";
+        assert_eq!(toml::from_str::<Config>(own).expect("valid").voice_server().voice.as_deref(), Some("marin"));
         let plain = Config::default();
         assert_eq!((example.model, example.countdown, example.sleep_after), (plain.model, plain.countdown, plain.sleep_after));
     }

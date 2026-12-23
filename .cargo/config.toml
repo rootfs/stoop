@@ -1,2 +1,7 @@
 [net]
 git-fetch-with-cli = true
+
+[env]
+# The oldest macOS that Stoop, and MLX in it, are for.
+MACOSX_DEPLOYMENT_TARGET = "14.0"
+MLX_MACOSX_DEPLOYMENT_TARGET = "14.0"

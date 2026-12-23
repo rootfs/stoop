@@ -34,7 +34,7 @@ fn ms(t: Instant) -> u128 {
 }
 
 async fn speech(tts: &OpenAiTts, text: &str) -> Vec<i16> {
-    let voice = Voice { model: TTS.into(), voice: None, language: "en".into(), expressive_tags: false };
+    let voice = Voice { model: TTS.into(), voice: None, language: "en".into(), expressive_tags: false, style: String::new() };
     let mut s = tts.speak(text, &voice, CancellationToken::new()).await.expect("tts");
     let (mut pcm, mut rate) = (Vec::new(), 0);
     while let Some(c) = s.next().await {
@@ -119,7 +119,7 @@ async fn main() {
 
     // Streamed speech.
     let tts = OpenAiTts::new(ep.clone());
-    let voice = Voice { model: TTS.into(), voice: None, language: "en".into(), expressive_tags: false };
+    let voice = Voice { model: TTS.into(), voice: None, language: "en".into(), expressive_tags: false, style: String::new() };
     let t = Instant::now();
     let mut s = tts.speak("Sure, I'm opening Safari for you now, give me just a second.", &voice, CancellationToken::new()).await.expect("tts");
     let (mut first, mut n, mut rate) = (None, 0usize, 0);

@@ -241,6 +241,9 @@ pub struct Voice {
     pub language: String,
     /// Whether paralinguistic tags such as `[laugh]` are rendered.
     pub expressive_tags: bool,
+    /// How it speaks, in plain words. Empty for as it is.
+    #[serde(default)]
+    pub style: String,
 }
 
 #[async_trait]
@@ -270,6 +273,14 @@ pub trait SpeechToText: Send + Sync {
 
     /// The transport the last `stream` call used (for calibration).
     fn transport(&self) -> Transport;
+}
+
+/// Turns speech that is all there into words.
+#[async_trait]
+pub trait Transcribe: Send + Sync {
+    /// `samples` are 16 kHz mono. What was said `before` tells apart words
+    /// that sound alike.
+    async fn transcribe(&self, samples: &[f32], before: &str) -> ModelResult<String>;
 }
 
 /// Sample rate of the realtime voice protocol.

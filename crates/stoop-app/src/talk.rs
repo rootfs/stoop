@@ -41,11 +41,8 @@ use stoop_core::agent::{
 };
 use stoop_core::model::{
     ModelResult, RealtimeCaps, RealtimeCommand, RealtimeConfig,
-    RealtimeEvent, RealtimeModel, RealtimeSession, ResponseStatus, TurnDetector, Usage, Voice,
+    RealtimeEvent, RealtimeModel, RealtimeSession, ResponseStatus, Transcribe, TurnDetector, Usage, Voice,
 };
-use stoop_models::stt::OpenAiStt;
-use stoop_models::OpenAiTts;
-use stoop_models::discovery::Kind;
 use stoop_platform::{
     AccessibilityTree, AppActions, Apps, Approval, Capabilities, DuplexAudio, InputSynth, KillSwitchTap, Permissions,
     Platform, ScreenCapture, UserPresence,
@@ -61,8 +58,6 @@ pub const STYLE: &str = "Speak in a calm, warm, friendly and steady voice, at an
 
 /// How to talk. [`TalkOptions::default`] is the `stoop talk` setup.
 pub struct TalkOptions {
-    /// TTS model id; the server's Qwen3-TTS (or any TTS) when `None`.
-    pub tts_model: Option<String>,
     /// The voice, one for every language.
     pub voice: String,
     /// How it speaks.
@@ -120,7 +115,6 @@ impl std::fmt::Debug for Job {
 impl Default for TalkOptions {
     fn default() -> Self {
         Self {
-            tts_model: None,
             voice: "vivian".into(),
             style: STYLE.into(),
             turn_detector: None,
@@ -136,7 +130,6 @@ impl Default for TalkOptions {
 impl std::fmt::Debug for TalkOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TalkOptions")
-            .field("tts_model", &self.tts_model)
             .field("voice", &self.voice)
             .field("style", &self.style)
             .field("reviewer", &self.reviewer.is_some())
@@ -618,13 +611,14 @@ impl Platform for TalkPlatform {
 
 // ------------------------------------------------------------ helpers
 
-fn voice(model: &str, name: &str) -> Voice {
-    Voice { model: model.to_owned(), voice: Some(name.to_owned()), language: String::new(), expressive_tags: false }
+/// Each engine knows its own model.
+fn voice(name: &str, style: &str) -> Voice {
+    Voice { model: String::new(), voice: Some(name.to_owned()), language: String::new(), expressive_tags: false, style: style.to_owned() }
 }
 
 /// What turns speech into words.
 #[derive(Clone)]
-struct Ears(Arc<OpenAiStt>);
+struct Ears(Arc<dyn Transcribe>);
 
 impl Ears {
     async fn hear(&self, speech: &[f32], before: &str) -> Result<String> {
@@ -808,25 +802,12 @@ pub async fn run(
     cancel: CancellationToken,
 ) -> Result<()> {
     let em = Emitter(events);
-    let models = &stack.server.models;
-    let tts_model = match &opts.tts_model {
-        Some(m) => m.clone(),
-        None => {
-            let speech: Vec<_> = models.iter().filter(|m| m.kind == Kind::Speech).collect();
-            speech
-                .iter()
-                .find(|m| m.id.contains("Qwen3-TTS") && m.id.contains("CustomVoice"))
-                .or_else(|| speech.first())
-                .map(|m| m.id.clone())
-                .context("the model server offers no text-to-speech model")?
-        }
-    };
     let detector = match opts.turn_detector.take() {
         Some(d) => d,
         None => turn_detector().await?,
     };
-    let tts = Arc::new(OpenAiTts::new(stack.server.endpoint.clone()).in_style(&opts.style));
-    let router = VoiceRouter::new(voice(&tts_model, &opts.voice));
+    let tts = Arc::new(stack.speech.speaking.clone());
+    let router = VoiceRouter::new(voice(&opts.voice, &opts.style));
 
     let (say_tx, mut say_rx) = mpsc::unbounded_channel::<(u64, String)>();
     let (speaking_tx, speaking_rx) = watch::channel(false);
@@ -843,8 +824,7 @@ pub async fn run(
             events: em.clone(),
         }),
     });
-    let recogniser = models.iter().find(|m| m.kind == Kind::Transcription).context("the model server offers no speech recogniser")?;
-    let ears = Ears(Arc::new(OpenAiStt::new(stack.server.endpoint.clone(), recogniser.id.clone(), None)));
+    let ears = Ears(Arc::new(stack.speech.hearing.clone()));
     let tasks = Tasks {
         platform,
         brain,

@@ -1,0 +1,30 @@
+[package]
+name = "stoop-voice"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Speech recognition and lively, multilingual speech on Apple silicon, in your own process: Qwen3-ASR and Qwen3-TTS through MLX"
+repository = "https://github.com/rootfs/stoop"
+readme = "README.md"
+keywords = ["speech-recognition", "text-to-speech", "voice", "mlx", "apple-silicon"]
+categories = ["multimedia::audio"]
+
+[dependencies]
+futures-core = "0.3.34"
+thiserror = "2"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+mlx-rs-core = { git = "https://github.com/OminiX-ai/OminiX-MLX", rev = "3c22ec5c4f1d2d48521c6ebaf9f20794e4d062ce" }
+qwen3-asr-mlx = { path = "../../vendor/qwen3-asr-mlx" }
+qwen3-tts-mlx = { path = "../../vendor/qwen3-tts-mlx" }
+tokio = { version = "1.55.0", features = ["sync"] }
+tracing = "0.1.45"
+
+[dev-dependencies]
+futures = "0.3.34"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

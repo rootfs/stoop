@@ -32,7 +32,7 @@ fn endpoint() -> Endpoint {
 /// Speaks `text` with Qwen3-TTS and returns 24 kHz PCM16.
 async fn say(text: &str, voice: &str) -> Vec<i16> {
     let tts = OpenAiTts::new(endpoint());
-    let v = Voice { model: TTS.into(), voice: Some(voice.into()), language: String::new(), expressive_tags: false };
+    let v = Voice { model: TTS.into(), voice: Some(voice.into()), language: String::new(), expressive_tags: false, style: String::new() };
     let mut s = tts.speak(text, &v, CancellationToken::new()).await.unwrap();
     let (mut rate, mut samples) = (0, Vec::new());
     while let Some(p) = s.next().await {

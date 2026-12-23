@@ -19,10 +19,15 @@ command -v cargo-packager >/dev/null || cargo install --locked cargo-packager
 
 # For Apple silicon, whichever Mac it is built on.
 export CARGO_BUILD_TARGET=aarch64-apple-darwin MACOSX_DEPLOYMENT_TARGET=14.0
+export CMAKE_TOOLCHAIN_FILE="$root/macos/arm64.cmake"
 cargo packager -p stoop --formats app --release --target "$CARGO_BUILD_TARGET"
 
 app="$root/target/packager/Stoop.app"
 lipo -archs "$app/Contents/MacOS/stoop" | grep -x "arm64 *" || { echo "not built for Apple silicon" >&2; exit 1; }
+# MLX looks for its GPU kernels beside the program. Only programs may be there,
+# so it finds a link.
+cp "$root/target/$CARGO_BUILD_TARGET/release/mlx.metallib" "$app/Contents/Resources/"
+ln -sf ../Resources/mlx.metallib "$app/Contents/MacOS/mlx.metallib"
 stamp=--timestamp
 [[ "$identity" == - ]] && stamp=--timestamp=none
 codesign --force --options runtime "$stamp" --entitlements "$root/macos/entitlements.plist" --sign "$identity" "$app"
