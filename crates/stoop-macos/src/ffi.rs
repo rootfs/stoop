@@ -280,6 +280,18 @@ pub(crate) fn ax_application(pid: i32) -> CFRetained<AXUIElement> {
     unsafe { AXUIElement::new_application(pid) }
 }
 
+/// The process that has the keyboard, as accessibility tells it now. What
+/// `NSWorkspace` says can be old in a program without a run loop.
+pub(crate) fn active_pid() -> Option<i32> {
+    let system = ax_system_wide();
+    ax_set_timeout(&system, 0.25);
+    let app = ax_attr(&system, "AXFocusedApplication").ok().flatten().and_then(ax_element)?;
+    let mut pid = 0;
+    // SAFETY: `pid` is a valid out-pointer for the call.
+    let err = unsafe { app.pid(NonNull::from(&mut pid)) };
+    (err == AXError::Success && pid > 0).then_some(pid)
+}
+
 pub(crate) fn ax_system_wide() -> CFRetained<AXUIElement> {
     // SAFETY: No arguments.
     unsafe { AXUIElement::new_system_wide() }

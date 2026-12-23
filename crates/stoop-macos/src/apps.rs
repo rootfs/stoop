@@ -39,7 +39,7 @@ pub(crate) fn frontmost() -> Result<(AppInfo, Option<Rect>)> {
     if let Some((pid, bounds)) = frontmost_window_owner()
         && let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
     {
-        return Ok((app_info(&app), Some(bounds)));
+        return Ok((app_info(&app), bounds));
     }
     // No regular window on screen (e.g. an app with only a menu bar).
     NSWorkspace::sharedWorkspace()
@@ -75,16 +75,22 @@ pub(crate) fn bundle_and_launch(pid: i32) -> Option<(PathBuf, u64)> {
     Some((PathBuf::from(bundle), launched))
 }
 
-/// The topmost normal-layer window on screen, owned by another process.
+/// The app the keys go to, and its topmost window if it has one on screen.
 /// Reading pids and bounds does not require Screen Recording permission.
-fn frontmost_window_owner() -> Option<(i32, Rect)> {
-    // A message is over every app, and the keys still go to the active one.
-    let active = NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| a.processIdentifier());
-    in_front(on_screen_windows(), active).map(|w| (w.pid, w.bounds))
+fn frontmost_window_owner() -> Option<(i32, Option<Rect>)> {
+    let own = std::process::id() as i32;
+    let active = ffi::active_pid().filter(|p| *p != own);
+    in_front(&on_screen_windows(), active)
 }
 
-fn in_front(windows: Vec<ScreenWindow>, active: Option<i32>) -> Option<ScreenWindow> {
-    windows.into_iter().find(|w| !w.modal || Some(w.pid) == active)
+/// An app that has just started may have no window yet and be in front all the
+/// same. When it is not known which app is active, it is the one on top, save
+/// for messages, which are over every app.
+fn in_front(windows: &[ScreenWindow], active: Option<i32>) -> Option<(i32, Option<Rect>)> {
+    match active {
+        Some(pid) => Some((pid, windows.iter().find(|w| w.pid == pid).map(|w| w.bounds))),
+        None => windows.iter().find(|w| !w.modal).map(|w| (w.pid, Some(w.bounds))),
+    }
 }
 
 /// The topmost normal-layer window on screen, owned by another process,
@@ -489,9 +495,12 @@ mod tests {
         let other_app = w(3, 8, 12.0, 37.0, 66.0, 20.0);
         let same_size = w(4, 7, 0.0, 33.0, 1512.0, 949.0);
         let message = ScreenWindow { modal: true, ..w(5, 7, 200.0, 200.0, 100.0, 50.0) };
-        let both = || vec![ScreenWindow { modal: true, ..w(5, 7, 200.0, 200.0, 100.0, 50.0) }, w(3, 8, 0.0, 0.0, 500.0, 500.0)];
-        assert_eq!(in_front(both(), Some(8)).map(|w| w.pid), Some(8), "the keys go there");
-        assert_eq!(in_front(both(), Some(7)).map(|w| w.pid), Some(7));
+        let both = [ScreenWindow { modal: true, ..w(5, 7, 200.0, 200.0, 100.0, 50.0) }, w(3, 8, 0.0, 0.0, 500.0, 500.0)];
+        let front = |active| in_front(&both, active).map(|(pid, at)| (pid, at.is_some()));
+        assert_eq!(front(Some(8)), Some((8, true)), "the keys go there");
+        assert_eq!(front(Some(7)), Some((7, true)));
+        assert_eq!(front(Some(9)), Some((9, false)), "it has no window yet");
+        assert_eq!(front(None), Some((8, true)));
         assert_eq!(ids(whole_windows(vec![message, controls, doc, other_app, same_size])), vec![5, 1, 3, 4], "a message is not part of what it covers");
     }
 

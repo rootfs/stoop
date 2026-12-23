@@ -31,6 +31,10 @@ const WIND_DOWN: Duration = Duration::from_secs(3);
 /// that long it is quicker to wait. It is mostly written by the time the user
 /// has finished talking over it.
 const RUN_OUT: Duration = Duration::from_millis(1200);
+/// How long a reply that the user has talked over may take to end by itself.
+const LAST_WORDS: Duration = Duration::from_millis(600);
+/// How long telling the brain that it was cut off may take.
+const MEND: Duration = Duration::from_millis(2500);
 /// Sent before the user says anything, and heard by no one.
 const WARM_UP: &str = "(The user has not said anything yet. Answer only: ready)";
 /// The longest the user is kept waiting for that.
@@ -130,7 +134,7 @@ pub struct Assistant {
     /// for them any more.
     cuts: AtomicU64,
     /// A reply that was cut off and is still being written.
-    running_out: tokio::sync::Mutex<Option<(Turn, String)>>,
+    running_out: tokio::sync::Mutex<Option<(Turn, String, Duration)>>,
     lost: Mutex<Option<Lost>>,
 }
 
@@ -288,7 +292,7 @@ impl Assistant {
         if working {
             self.cancel(brain, turn, said).await;
         } else {
-            *self.running_out.lock().await = Some((turn, said.to_owned()));
+            *self.running_out.lock().await = Some((turn, said.to_owned(), RUN_OUT));
         }
     }
 
@@ -298,10 +302,24 @@ impl Assistant {
         *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(Lost(said.to_owned()));
     }
 
+    /// The user is talking over a long reply. Stops it now, and tells the
+    /// brain what they heard of it, while they still talk: after a stop the
+    /// CLI has forgotten the reply and is slow to answer once, and this way
+    /// it is not their answer that waits.
+    async fn mend(&self, brain: &Copilot, turn: Turn, said: &str) {
+        self.cancel(brain, turn, said).await;
+        let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let cut_off = self.cut_off.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let note = message("(They are still talking, and their words come next. Answer only: ok)", false, None, cut_off, lost);
+        let Ok(note) = self.boundary.conceal(&note).await else { return };
+        let (_, turn) = brain.prompt(note);
+        *self.running_out.lock().await = Some((turn, String::new(), MEND));
+    }
+
     /// Makes way for the next prompt.
     async fn make_way(&self, brain: &Copilot) {
-        if let Some((mut turn, said)) = self.running_out.lock().await.take()
-            && tokio::time::timeout(RUN_OUT, &mut turn).await.is_err()
+        if let Some((mut turn, said, most)) = self.running_out.lock().await.take()
+            && tokio::time::timeout(most, &mut turn).await.is_err()
         {
             self.cancel(brain, turn, &said).await;
         }
@@ -348,6 +366,8 @@ impl Assistant {
             let mut talking = false;
             let mut working = false;
             let mut cuts = self.cuts.load(Ordering::Relaxed);
+            let mut talked_over: Option<std::time::Instant> = None;
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
             loop {
                 tokio::select! {
                     // What it said comes before what it did and how it ended.
@@ -370,6 +390,13 @@ impl Assistant {
                         self.drop_turn(&parts.brain, turn, &said, working).await;
                         next = s.text;
                         continue 'turn;
+                    }
+                    _ = tick.tick(), if talking && self.cuts.load(Ordering::Relaxed) != cuts => {
+                        if talked_over.get_or_insert_with(std::time::Instant::now).elapsed() > LAST_WORDS {
+                            tracing::info!("stopped while the user talks");
+                            self.mend(&parts.brain, turn, &said).await;
+                            return Ok(Outcome::Replied(said));
+                        }
                     }
                     e = events.recv() => match e {
                         Some(Event::Words(w)) => {
