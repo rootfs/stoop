@@ -19,6 +19,7 @@ command -v cargo-packager >/dev/null || cargo install --locked cargo-packager
 
 # For Apple silicon, whichever Mac it is built on.
 export CARGO_BUILD_TARGET=aarch64-apple-darwin MACOSX_DEPLOYMENT_TARGET=14.0
+export CMAKE_TOOLCHAIN_FILE="$root/macos/arm64.cmake"
 cargo packager -p stoop --formats app --release --target "$CARGO_BUILD_TARGET"
 
 app="$root/target/packager/Stoop.app"
