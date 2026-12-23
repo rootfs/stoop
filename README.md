@@ -16,7 +16,11 @@ A native macOS voice assistant: full-duplex speech, computer use and MCP, with C
 ## Copilot is the brain, Stoop is the body
 
 Stoop is inspired by [OpenAI's Skydive](https://openai.com/index/meet-skydive/), which lets you talk to your Mac and watch it
-work. It is an open source take on that idea, with a different brain: the Copilot you already have.
+work. Skydive works the screen. Stoop works the screen *and* goes past it:
+
+> **Tools first, screen when needed.** Where an app has MCP tools, one call does what would take many clicks. Where it has
+> none, Stoop sees, clicks and types as you would. It mixes the two within one task, and the MCP servers you already have
+> plug straight in.
 
 Most desktop assistants build their own agent. Stoop does not: it hands every thought to
 [Copilot CLI](https://github.com/github/copilot-cli), a complete agent harness, and puts all of its own work into what a
@@ -36,7 +40,7 @@ No agent framework, no API keys, no second subscription: two open protocols,
 ## What it does
 
 - **Talks like a person.** It listens while it speaks and works. Cut in, correct it, or add to a request half-way.
-- **Uses your Mac.** Reads the screen through accessibility, falls back to pictures, and prefers an app's own tools.
+- **Mixes tools and screen.** Calls an app's MCP tools when it has them; otherwise reads the screen, clicks and types.
 - **Finishes the job.** When a step fails it looks at the screen, answers what is in the way, tries another way, or asks.
 - **Sleeps quietly.** Asleep, the microphone is closed and nothing runs; macOS itself listens for the phrase.
 - **Works with the lid closed**, through web pages, MCP servers and app tools.
