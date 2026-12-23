@@ -50,7 +50,7 @@ fi
 
 cd "$root"
 command -v cargo-packager >/dev/null || cargo install --locked cargo-packager
-cargo packager -q -p stoop --formats app
+cargo packager -q -p stoop --formats app --release
 
 app="$root/target/packager/Stoop.app"
 codesign --force --options runtime --timestamp=none \

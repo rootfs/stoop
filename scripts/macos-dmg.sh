@@ -19,10 +19,10 @@ command -v cargo-packager >/dev/null || cargo install --locked cargo-packager
 
 # For Apple silicon, whichever Mac it is built on.
 export CARGO_BUILD_TARGET=aarch64-apple-darwin MACOSX_DEPLOYMENT_TARGET=14.0
-cargo packager -q -p stoop --formats app --target "$CARGO_BUILD_TARGET" --binaries-dir "$root/target/$CARGO_BUILD_TARGET/release"
+cargo packager -p stoop --formats app --release --target "$CARGO_BUILD_TARGET"
 
 app="$root/target/packager/Stoop.app"
-[[ "$(lipo -archs "$app/Contents/MacOS/stoop")" == arm64 ]]
+lipo -archs "$app/Contents/MacOS/stoop" | grep -x "arm64 *" || { echo "not built for Apple silicon" >&2; exit 1; }
 stamp=--timestamp
 [[ "$identity" == - ]] && stamp=--timestamp=none
 codesign --force --options runtime "$stamp" --entitlements "$root/macos/entitlements.plist" --sign "$identity" "$app"

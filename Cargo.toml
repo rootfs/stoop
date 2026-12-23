@@ -88,7 +88,6 @@ product-name = "Stoop"
 identifier = "app.stoop"
 description = "Talk to your Mac and have it done"
 out-dir = "target/packager"
-binaries-dir = "target/release"
 before-packaging-command = "cargo build --release"
 binaries = [{ path = "stoop", main = true }]
 formats = ["app"]
