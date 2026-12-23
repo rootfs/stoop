@@ -336,7 +336,7 @@ impl UserPresence for Nobody {
 // ------------------------------------------------------------ the run
 
 async fn synth(tts: &dyn TextToSpeech, text: &str, voice: &str) -> (u32, Vec<f32>) {
-    let v = Voice { model: String::new(), voice: Some(voice.into()), language: String::new(), expressive_tags: false, style: String::new() };
+    let v = Voice { model: String::new(), voice: Some(voice.into()), language: String::new(), expressive_tags: false, style: String::new(), tone: String::new() };
     let mut s = tts.speak(text, &v, CancellationToken::new()).await.unwrap();
     let (mut rate, mut out) = (0, Vec::new());
     while let Some(p) = s.next().await {
@@ -416,6 +416,8 @@ async fn a_spoken_conversation_that_can_be_cut_into_and_added_to() {
         ("story", "Tell me a long story about a dragon who learns to bake bread."),
         ("barge", "Sorry, stop. How many legs does a spider have?"),
         ("back", "What was the story about that you were telling me?"),
+        ("tale", "Tell me a long story about a lighthouse keeper."),
+        ("stop", "Stop."),
         ("task", "Type a shopping list into the document on my screen: apples, bread and cheese, one per line."),
         ("add", "Also add two bottles of milk."),
     ];
@@ -508,6 +510,20 @@ async fn a_spoken_conversation_that_can_be_cut_into_and_added_to() {
     report.push(format!("memory of a story that was cut off: {said:?}"));
     assert!(said.to_lowercase().contains("dragon"), "{said}");
     tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // "Stop", and nothing else: it stops, and nobody has a remark on it.
+    let from = log.lock().unwrap().len();
+    wire.speak(&speech["tale"]);
+    wait_for(&log, from, 60, speaking).await.expect("no story");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let from = log.lock().unwrap().len();
+    let (_, end) = wire.speak(&speech["stop"]);
+    let (_, silent, _) = wait_for(&log, from, 10, |e| matches!(e, TalkEvent::Interrupted { .. })).await.expect("not cut off");
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let said = spoken_since(&log, from);
+    report.push(format!("stop: silent {} ms after the word, then said {said:?}", ms(silent.saturating_duration_since(end))));
+    let steered = log.lock().unwrap()[from..].iter().any(|(_, e)| matches!(e, TalkEvent::TaskSteered { .. }));
+    assert!(!steered && said.len() < 20, "went on after a stop: {said}");
 
     let from = log.lock().unwrap().len();
     let (_, end) = wire.speak(&speech["task"]);

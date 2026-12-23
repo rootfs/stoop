@@ -27,7 +27,8 @@ safety = "full"
 countdown = 3
 
 # The voice, one for every language: vivian, serena, ryan, aiden, dylan, eric,
-# uncle_fu, ono_anna or sohee.
+# uncle_fu, ono_anna or sohee. Two with a + between them, such as "vivian+ryan",
+# make a voice in between. Or just ask: "speak more slowly from now on".
 voice = "vivian"
 # voice_style = "Speak in a calm, warm, friendly and steady voice, at an even, natural pace."
 

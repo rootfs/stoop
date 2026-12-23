@@ -30,6 +30,8 @@ pub struct Synthesizer {
 /// Who speaks, and how.
 #[derive(Debug, Clone, Copy)]
 pub struct Manner<'a> {
+    /// A name, or several with `+` between them for a voice that is between
+    /// theirs.
     pub speaker: &'a str,
     /// Such as `english`; `auto` lets the model tell from the text.
     pub language: &'a str,
@@ -38,6 +40,18 @@ pub struct Manner<'a> {
     /// The same seed speaks the same text the same way.
     pub seed: Option<u64>,
 }
+
+/// Speech that is there already, for what follows to go on from.
+#[derive(Debug, Clone, Default)]
+pub struct Said {
+    pub text: String,
+    /// 80 ms each.
+    pub frames: Vec<[i32; 16]>,
+}
+
+/// Frames that the decoder hears again before it goes on, so that the sound
+/// has no seam.
+const RUN_UP: usize = 25;
 
 impl Synthesizer {
     /// Loads the folder of a CustomVoice model as `mlx-community` publishes it.
@@ -64,10 +78,15 @@ impl Synthesizer {
         all
     }
 
-    /// Starts to speak. The sound comes from [`Speech::next`].
-    pub fn speak(&mut self, text: &str, manner: Manner<'_>) -> Result<Speech<'_>> {
+    /// Starts to speak. The sound comes from [`Speech::next`]. It goes on from
+    /// what was `said`: the voice, its pace and its mood stay what they were.
+    /// Of a sentence that was only begun, `said` has the frames and no text,
+    /// and `text` is all of it; that way the rest of it can be in another
+    /// manner.
+    pub fn speak(&mut self, text: &str, manner: Manner<'_>, said: &Said) -> Result<Speech<'_>> {
+        let whole = if said.text.is_empty() { text.to_owned() } else { format!("{} {text}", said.text) };
         let words = |t: &str| self.tokenizer.encode(t, false).map(|e| e.get_ids().to_vec()).map_err(|e| Error::Model(e.to_string()));
-        let text = words(text)?;
+        let text = words(&whole)?;
         let mut style = Vec::new();
         if !manner.style.is_empty() {
             // The marks are no words of this tokenizer; their numbers are given.
@@ -76,10 +95,18 @@ impl Synthesizer {
             style.push(self.tts_config.im_end_token_id);
             style.extend(words("\n")?);
         }
-        let prefix = build_codec_prefix(&self.tts_config.talker_config, manner.language, manner.speaker)?;
-        let state = GenerationState::new(&mut self.talker, &text, &style, &prefix, &self.gen_config, &self.tts_config, manner.seed)?;
+        let config = &self.tts_config.talker_config;
+        let speakers = manner.speaker.split('+').map(|s| generate::speaker_id(config, s.trim())).collect::<Result<Vec<_>>>()?;
+        let first = manner.speaker.split('+').next().unwrap_or_default().trim();
+        let prefix = build_codec_prefix(config, manner.language, first)?;
+        let state = GenerationState::new(&mut self.talker, &text, &style, &prefix, &speakers, &said.frames, &self.gen_config, &self.tts_config, manner.seed)?;
         self.decoder.begin();
-        Ok(Speech { state, talker: &mut self.talker, decoder: &mut self.decoder, ahead: None })
+        let run_up = &said.frames[said.frames.len().saturating_sub(RUN_UP)..];
+        if !run_up.is_empty() {
+            self.decoder.decode_later(&mlx_rs::Array::from_slice(&run_up.concat(), &[run_up.len() as i32, 16]))?;
+            mlx_rs::transforms::async_eval(self.decoder.state())?;
+        }
+        Ok(Speech { state, talker: &mut self.talker, decoder: &mut self.decoder, ahead: None, text: whole })
     }
 }
 
@@ -90,9 +117,15 @@ pub struct Speech<'a> {
     decoder: &'a mut SpeechTokenizerDecoder,
     /// A frame that the GPU works on already.
     ahead: Option<mlx_rs::Array>,
+    text: String,
 }
 
 impl Speech<'_> {
+    /// All that was said until now, for the next to go on from.
+    pub fn said(&self) -> Said {
+        Said { text: self.text.clone(), frames: self.state.said().to_vec() }
+    }
+
     /// The next `frames` of 80 ms, or fewer at the end; `None` after it.
     ///
     /// The frames, their sound and the first frame of what follows go to the

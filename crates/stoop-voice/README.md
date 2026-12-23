@@ -40,7 +40,14 @@ println!("{:?}: {}", heard.language, heard.text);
 - **Many languages.** It speaks Chinese, English, French, German, Italian, Japanese, Korean, Portuguese, Russian and Spanish,
   and hears these and more. It tells them itself, also when they are mixed.
 - **Names it gets right.** Tell it what was said before, or which names may come up. In our test with rare names, errors in
-  the letters went from 7 to 0.8 %.
+  the letters went from 7 to 0.8 %; with the right names among 40 others, to 2.3 %.
+- **Words while they are said.** Hear all that was said so far again and again while somebody speaks. Each time it reads its
+  last answer and only writes what is new, so the last time, when they stop, takes half as long or less: 63 ms and not 130
+  for read English, 180 and not 470 for long German sentences.
+- **It knows when it is unsure.** Each word comes with how sure it was. Of rare names below 0.6, nearly two thirds were
+  wrong; of plain English, less than one word in a hundred is that low.
+- **One voice throughout.** A sentence can go on from the last one. The jump in pitch between two sentences is then half as
+  large.
 - **Nothing to look after.** No port, no second program to start or to update, and what is said never leaves the process.
 
 Next to the same models on a good server for them, [oMLX](https://github.com/jundot/omlx), on the same M4 Max:
@@ -53,7 +60,7 @@ Next to the same models on a good server for them, [oMLX](https://github.com/jun
 | Letters misheard: read English, read Chinese | 1.6 %, 8.4 % | 1.6 %, 8.4 % |
 | Short sentences (commands) | 104 ms | 114 ms |
 
-So speed is not the reason to choose it over a server; being one with your program is. A server is the better choice if
+The table is for sound that is heard once, and for sentences on their own. So speed is not the reason to choose it over a server; being one with your program is. A server is the better choice if
 several programs share the models, or if a failure on the GPU must not take your program down with it.
 
 ## How it works
@@ -76,13 +83,46 @@ decoder turns codes into sound. The first piece is one frame, to be heard soon; 
 While the GPU works on one frame, the next is already being prepared, and the decoder keeps its place, so that no piece costs
 more than the last.
 
+Speech that goes on from the last sentence is given that sentence, its text and its frames, as if it had just said it. The
+style must be the same: what was said weighs more than new directions. For a new tone, start afresh.
+
 **Hearing.** The sound becomes a spectrogram, an encoder turns it into features, and a language model writes down the
-language and the words. What you give as context goes before them, which is how it knows the names.
+language and the words. What you give as context goes before them, which is how it knows the names. A guess, the answer from
+when less had been said, is read in one go, and the model tells for each word whether it would have written the same.
 
 The models are [Qwen3-ASR 1.7B](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-8bit) and
 [Qwen3-TTS 1.7B CustomVoice](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit), 8-bit, both
 Apache 2.0. The code that runs them comes from [OminiX-MLX](https://github.com/OminiX-ai/OminiX-MLX);
 what was changed is told in [vendor](https://github.com/rootfs/stoop/tree/main/vendor).
+
+## More of it
+
+```rust,no_run
+# #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+# async fn more(engine: stoop_voice::Engine, sound_so_far: Vec<f32>, played: usize) -> stoop_voice::Result<()> {
+use stoop_voice::{Manner, split_at_heard};
+
+// A voice between two others, that goes on in the tone of its last sentence.
+let manner = Manner { voice: "vivian+ryan".into(), style: "Calm.".into(), goes_on: true, ..Manner::default() };
+let text = "The meeting went well, and then the lights went out.";
+let speech = engine.say(text, &manner);
+
+// Turn to another tone in the middle: from the next pause after what was played.
+let scared = Manner { style: "Frightened and tense.".into(), ..manner };
+let (end, rest) = engine.say_rest(text, &sound_so_far, played, &scared).await?;
+
+// Where was it cut off? Hear what was played of it.
+let (said, unsaid) = split_at_heard(text, "The meeting went well and");
+assert_eq!(said, "The meeting went well, and");
+
+// Nobody talks: give back 6 GB. The next call has them again in half a second.
+engine.rest();
+# Ok(())
+# }
+```
+
+A change of tone in the middle of a sentence may repeat a short word at the seam: 3 of 32 did in our test. No direction makes
+it truly whisper.
 
 ## What to know
 

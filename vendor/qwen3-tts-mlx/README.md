@@ -13,4 +13,5 @@ out. What is different, each checked against the original in [mlx-audio](https:/
   sound is the same.
 - The sound is clipped, not bent by `tanh`. Words are split as by the tokenizer of Qwen2. The decoder looks back 72
   frames, not 73.
+- Speech can go on from speech that is there, text and frames, and a voice can be the mean of several.
 - Speech is only pressed to end when it is three times as long as the text would take.

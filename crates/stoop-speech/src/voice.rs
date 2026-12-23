@@ -234,6 +234,19 @@ fn push_nonblank(out: &mut Vec<String>, s: String) {
     }
 }
 
+/// The tone a sentence begins with, in brackets, and the sentence without it:
+/// `[gently] I am sorry.`
+pub fn tone(sentence: &str) -> (&str, &str) {
+    let all = sentence.trim_start();
+    let tag = all.strip_prefix('[').and_then(|t| t.split_once(']'));
+    match tag {
+        Some((t, rest)) if !t.trim().is_empty() && t.len() <= 40 && t.chars().all(|c| c.is_alphabetic() || matches!(c, ' ' | ',' | '-')) => {
+            (t.trim(), rest.trim_start())
+        }
+        _ => ("", sentence),
+    }
+}
+
 /// Removes paralinguistic tags such as `[laugh]` for voices that would read
 /// them aloud.
 pub fn strip_tags(text: &str) -> String {
@@ -271,12 +284,21 @@ pub fn strip_tags(text: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_tone_leads_its_sentence() {
+        assert_eq!(tone("[gently] I am sorry."), ("gently", "I am sorry."));
+        assert_eq!(tone(" [calm, slow]Yes."), ("calm, slow", "Yes."));
+        for plain in ["Yes.", "I wrote to [email-1].", "[1] is a note.", "[] is a list.", "[open"] {
+            assert_eq!(tone(plain), ("", plain));
+        }
+    }
+
     fn voice(name: &str, lang: &str) -> Voice {
         Voice {
             model: "tts".into(),
             voice: Some(name.into()),
             language: lang.into(),
-            expressive_tags: false, style: String::new(),
+            expressive_tags: false, style: String::new(), tone: String::new(),
         }
     }
 

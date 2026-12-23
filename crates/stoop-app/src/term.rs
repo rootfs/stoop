@@ -83,6 +83,7 @@ fn status(s: &str) {
 #[async_trait]
 impl AgentUi for TerminalUi {
     async fn say(&self, text: &str) {
+        let (_, text) = stoop_speech::voice::tone(text);
         println!("{text}");
         self.note(text);
     }

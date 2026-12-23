@@ -22,26 +22,11 @@ const FRAMES_PER_TEXT_TOKEN: usize = 4;
 
 /// Build the codec prefix for CustomVoice mode with specified language.
 /// Returns [think, think_bos, lang_id, think_eos, spk_id]
-pub fn build_codec_prefix(
-    talker_config: &TalkerConfig,
-    language: &str,
-    speaker: &str,
-) -> Result<Vec<u32>> {
+pub fn build_codec_prefix(talker_config: &TalkerConfig, language: &str, speaker: &str) -> Result<Vec<u32>> {
     // Left to the model, which tells from the text.
     let lang_id = if language == "auto" { None } else { Some(resolve_language_id(talker_config, language)?) };
 
-    let spk_id = talker_config
-        .spk_id
-        .get(speaker)
-        .copied()
-        .ok_or_else(|| {
-            crate::error::Error::Config(format!(
-                "Unknown speaker '{}'. Available: {:?}",
-                speaker,
-                talker_config.spk_id.keys().collect::<Vec<_>>()
-            ))
-        })?;
-
+    let spk_id = speaker_id(talker_config, speaker)?;
     let Some(lang_id) = lang_id else {
         let mut prefix = build_codec_prefix_nothink(talker_config);
         prefix.push(spk_id);
@@ -63,6 +48,12 @@ fn build_codec_prefix_nothink(talker_config: &TalkerConfig) -> Vec<u32> {
         talker_config.codec_think_bos_id,  // 2156
         talker_config.codec_think_eos_id,  // 2157
     ]
+}
+
+pub fn speaker_id(talker_config: &TalkerConfig, speaker: &str) -> Result<u32> {
+    talker_config.spk_id.get(speaker).copied().ok_or_else(|| {
+        crate::error::Error::Config(format!("Unknown speaker '{speaker}'. Available: {:?}", talker_config.spk_id.keys().collect::<Vec<_>>()))
+    })
 }
 
 fn resolve_language_id(talker_config: &TalkerConfig, language: &str) -> Result<u32> {
@@ -96,6 +87,8 @@ pub struct GenerationState {
     finished: bool,
     /// Recent token0 values for repetition loop detection
     recent_tokens: Vec<u32>,
+    /// All frames that were spoken.
+    said: Vec<[i32; 16]>,
     /// The last tokens, for the repetition penalty.
     recent: Option<Array>,
     /// Past this many frames it is pressed to end.
@@ -113,6 +106,8 @@ impl GenerationState {
         text_token_ids: &[u32],
         instruct_token_ids: &[u32],
         codec_prefix: &[u32],
+        speakers: &[u32],
+        said: &[[i32; 16]],
         gen_config: &GenerationConfig,
         tts_config: &Qwen3TtsConfig,
         seed: Option<u64>,
@@ -126,7 +121,7 @@ impl GenerationState {
 
         // The model reads the whole text before it speaks, and so knows how a
         // word goes on and where the sentence is going.
-        let input_embed = talker.build_whole_text_embedding(instruct_token_ids, text_token_ids, codec_prefix, tts_config)?;
+        let input_embed = talker.build_whole_text_embedding(instruct_token_ids, text_token_ids, codec_prefix, speakers, said, tts_config)?;
         let (prefill_logits, prefill_hidden) = talker.forward_step(input_embed)?;
         let logits = prefill_logits.index((.., -1.., ..));
         let hidden = prefill_hidden.index((.., -1.., ..));
@@ -141,6 +136,9 @@ impl GenerationState {
         // Speech may be slow, and is let go on; far past the text it is lost.
         let long = text_token_ids.len() * FRAMES_PER_TEXT_TOKEN * 3 + 40;
         let eos_unit_mask = build_eos_unit_mask(vocab_size, eos_token);
+        // What was said counts as said before.
+        let lately: Vec<i32> = said[said.len().saturating_sub(64)..].iter().map(|f| f[0]).collect();
+        let recent = (!lately.is_empty()).then(|| Array::from_slice(&lately, &[lately.len() as i32]));
 
         Ok(Self {
             logits,
@@ -156,8 +154,9 @@ impl GenerationState {
             gen_config: gen_config.clone(),
             finished: false,
             recent_tokens: Vec::new(),
-            recent: None,
-            long,
+            said: said.to_vec(),
+            recent,
+            long: long.saturating_sub(said.len()).max(24),
             eos_unit_mask,
             mem_guard: mlx_rs_core::memory::MemoryGuard::default_guard(),
         })
@@ -209,8 +208,13 @@ impl GenerationState {
                 self.finished = true;
                 return i;
             }
+            self.said.push(*f);
         }
         frames.len()
+    }
+
+    pub fn said(&self) -> &[[i32; 16]] {
+        &self.said
     }
 
     /// Returns true if generation has finished (EOS or max tokens).

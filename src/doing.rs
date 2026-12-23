@@ -96,6 +96,7 @@ pub fn describe(tool: &str, args: &Value, label: &dyn Fn(&str) -> Option<String>
         "open" => text("target").map_or("Opening".into(), |t| format!("Opening {}", if t.contains("://") { site(t) } else { short(t) })),
         "click" => target().map_or("Clicking".into(), |l| format!("Clicking “{l}”")),
         "rest" => "Going to sleep".into(),
+        "voice" => "Changing the voice".into(),
         "drag" => "Dragging".into(),
         "scroll" => "Scrolling".into(),
         "switch" => "Switching windows".into(),
@@ -128,6 +129,10 @@ pub fn describe(tool: &str, args: &Value, label: &dyn Fn(&str) -> Option<String>
 /// The same, to be spoken as work begins, in the language of what the user
 /// said. `None` where it has no words in that language.
 pub fn aloud(tool: &str, args: &Value, said: &str) -> Option<String> {
+    // It takes no time, and the new voice speaks for itself.
+    if tool == "voice" {
+        return None;
+    }
     let han = said.chars().any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'));
     let kana = said.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}'));
     if han && !kana {
@@ -173,6 +178,7 @@ mod tests {
         assert_eq!(d("type_text", json!({ "text": "\nDear Mr. Ortiz, the kitchen tap has been leaking" })), "Typing “Dear Mr. Ortiz, the kitchen…”");
         assert_eq!(d("steps", json!({ "steps": [{}, {}] })), "Doing 2 things");
         let a = |tool: &str, args: Value, said: &str| aloud(tool, &args, said);
+        assert_eq!([a("voice", json!({ "manner": "slow" }), "Speak slowly."), a("voice", json!({}), "说慢一点")], [None, None]);
         assert_eq!(a("open", json!({ "target": "Calculator" }), "open it").as_deref(), Some("Opening Calculator."));
         assert_eq!(a("web__read", json!({ "url": "https://en.wikipedia.org/wiki/Moon" }), "how big?").as_deref(), Some("Reading en.wikipedia.org."));
         assert_eq!(a("open", json!({ "target": "Safari" }), "打开 Safari").as_deref(), Some("正在打开Safari。"));

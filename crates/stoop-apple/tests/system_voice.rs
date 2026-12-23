@@ -12,7 +12,7 @@ fn main() {
     use tokio_util::sync::CancellationToken;
 
     async fn speaks_and_stops() {
-        let voice = Voice { model: String::new(), voice: None, language: String::new(), expressive_tags: false, style: String::new() };
+        let voice = Voice { model: String::new(), voice: None, language: String::new(), expressive_tags: false, style: String::new(), tone: String::new() };
         for text in ["You have two meetings tomorrow.", "明天上午九点开会。"] {
             let sound: Vec<_> = SystemVoice.speak(text, &voice, CancellationToken::new()).await.unwrap().collect().await;
             let sound: Vec<Pcm> = sound.into_iter().collect::<Result<_, _>>().unwrap();

@@ -28,6 +28,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
+use stoop_app::speech::Speech;
 use stoop_core::agent::{Agent, Hands, Observation, Outcome, Went};
 use stoop_core::model::ToolCall;
 use stoop_platform::Platform;
@@ -42,6 +43,7 @@ const LOOK: &str = "look";
 const PICTURE: &str = "picture";
 const STEPS: &str = "steps";
 const REST: &str = "rest";
+const VOICE: &str = "voice";
 /// Steps in one go.
 const MAX_STEPS: usize = 12;
 
@@ -136,6 +138,8 @@ async fn hear_out(mut speaking: watch::Receiver<bool>, mut added: watch::Receive
 }
 
 struct Inner {
+    /// What it hears and speaks with, if it does.
+    speech: Option<Speech>,
     hands: tokio::sync::Mutex<Hands>,
     boundary: Arc<Boundary>,
     job: Mutex<Job>,
@@ -166,6 +170,37 @@ fn tool(name: &str, about: &str, schema: Value, reads: bool) -> Tool {
     t
 }
 
+/// So many names are enough; more would slow down the recogniser.
+const NAMES: usize = 40;
+
+/// The names in what is written on the screen: words with a capital, and those
+/// that follow one another together.
+fn names<'a>(labels: impl Iterator<Item = &'a str>) -> String {
+    let mut all: Vec<String> = Vec::new();
+    for label in labels {
+        let mut run: Vec<&str> = Vec::new();
+        for word in label.split_whitespace().chain([""]) {
+            let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+            let named = bare.chars().next().is_some_and(char::is_uppercase) && bare.chars().count() > 2 && run.len() < 3;
+            if named {
+                run.push(bare);
+            }
+            if !named || !word.ends_with(char::is_alphanumeric) {
+                let name = run.join(" ");
+                if !name.is_empty() && !all.contains(&name) {
+                    all.push(name);
+                }
+                run.clear();
+            }
+        }
+        if all.len() >= NAMES {
+            break;
+        }
+    }
+    all.truncate(NAMES);
+    all.join(", ")
+}
+
 /// The app in front, for a model that may not see more.
 fn withheld(obs: &Observation) -> String {
     let app = obs.app().map_or("The app in front", |a| a.name.as_str());
@@ -177,7 +212,7 @@ If you need to know what is in it, ask the user."
 
 impl Server {
     /// `agent`'s model is not used.
-    pub async fn new(agent: Agent, boundary: Arc<Boundary>, watch: Arc<Watch>) -> Self {
+    pub async fn new(agent: Agent, boundary: Arc<Boundary>, watch: Arc<Watch>, speech: Option<Speech>) -> Self {
         let mut hands = Hands::new(agent).await;
         let line = boundary.clone();
         hands.withhold(Arc::new(move |o| line.is_private(o)));
@@ -195,6 +230,15 @@ by calling you.",
             none.clone(),
             true,
         ));
+        if speech.is_some() {
+            tools.push(tool(
+                VOICE,
+                "Change how your voice sounds from now on, when the user asks for it. It takes effect with your next sentence.",
+                json!({ "type": "object", "required": ["manner"], "properties": { "manner": { "type": "string", "description":
+                    "All of how it is to sound, such as: Speak slowly, softly and calmly. Empty to sound as usual again." } } }),
+                true,
+            ));
+        }
         // What one step can be: the screen's tools, not an app's own.
         let kinds: Vec<&str> = hands.specs().iter().map(|s| s.name.as_str()).filter(|n| !n.contains("__") && *n != "more").collect();
         tools.push(tool(
@@ -226,7 +270,7 @@ tools with its arguments. They run in order and stop at the first that does not 
             speaking: watch::channel(false).1,
             added: watch::Sender::default(),
         });
-        Self(Arc::new(Inner { hands: tokio::sync::Mutex::new(hands), boundary, job, tools, watch, trouble: Mutex::default() }))
+        Self(Arc::new(Inner { hands: tokio::sync::Mutex::new(hands), boundary, job, tools, watch, trouble: Mutex::default(), speech }))
     }
 
     /// The user asks for something, and approves through `platform` where they
@@ -274,6 +318,12 @@ tools with its arguments. They run in order and stop at the first that does not 
             all.extend(self.picture(hands, cancel).await);
         }
         all
+    }
+
+    /// What the user says next may be about what is on the screen.
+    fn expect_names(&self, hands: &Hands) {
+        let (Some(speech), Some(tree)) = (&self.0.speech, hands.observation().and_then(|o| o.tree.as_ref())) else { return };
+        speech.hearing.expect(names(tree.elements.iter().map(|e| e.label.as_str())));
     }
 
     /// The user adds to it.
@@ -358,6 +408,15 @@ tools with its arguments. They run in order and stop at the first that does not 
             self.0.watch.rest();
             return vec![ContentBlock::text("You are going to sleep now.")];
         }
+        if let (VOICE, Some(speech)) = (name, &self.0.speech) {
+            let manner = args.get("manner").and_then(Value::as_str).unwrap_or_default().trim();
+            speech.speaking.sound(manner.to_owned());
+            let kept = if manner.is_empty() { stoop_app::talk::STYLE } else { manner };
+            if let Err(e) = crate::config::keep("voice_style", kept) {
+                tracing::warn!(error = %format!("{e:#}"), "the voice is as asked for only until the next start");
+            }
+            return vec![ContentBlock::text("Your voice is different from your next sentence on. Say something short in it.")];
+        }
         let mut hands = tokio::select! {
             h = self.0.hands.lock() => h,
             () = cancel.cancelled() => return vec![ContentBlock::text("Stopped.")],
@@ -370,7 +429,11 @@ tools with its arguments. They run in order and stop at the first that does not 
             (what.clone(), self.0.watch.begin(what, !looks))
         };
         match name {
-            LOOK => return vec![ContentBlock::text(self.screen(&mut hands, &cancel).await)],
+            LOOK => {
+                let seen = self.screen(&mut hands, &cancel).await;
+                self.expect_names(&hands);
+                return vec![ContentBlock::text(seen)];
+            }
             PICTURE => return self.picture(&mut hands, &cancel).await,
             _ => {}
         }
@@ -464,6 +527,15 @@ impl ServerHandler for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_picked_from_what_is_written() {
+        let labels = ["Message from Siobhan Kelly, about lunch", "send", "Siobhan Kelly", "OK", "Qwen: the model"];
+        assert_eq!(names(labels.into_iter()), "Message, Siobhan Kelly, Qwen");
+        let many: Vec<String> = (0..100).map(|i| format!("Name{i}")).collect();
+        assert_eq!(names(many.iter().map(String::as_str)).split(", ").count(), NAMES);
+        assert_eq!(names([""].into_iter()), "");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn nothing_is_changed_while_the_user_is_still_talking() {

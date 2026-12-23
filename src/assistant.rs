@@ -16,6 +16,7 @@ use stoop_core::agent::{Agent, AgentConfig, AgentEvent, AgentUi, CountdownEnd, O
 use stoop_core::model::NoModel;
 use stoop_core::safety::{AuditSink, Checks};
 use stoop_platform::{Approval, Platform};
+use stoop_speech::voice::tone;
 use stoop_speech::SentenceSplitter;
 
 use crate::boundary::Boundary;
@@ -109,6 +110,9 @@ fn unmarked(text: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CutOff(String);
 
+/// The most that is told of what was heard before a cut, from the end.
+const HEARD_LAST: usize = 300;
+
 /// The start of a reply the CLI dropped from the conversation when it was
 /// cancelled. Without it the model denies having said any of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +141,8 @@ pub struct Assistant {
     /// A reply that was cut off and is still being written.
     running_out: tokio::sync::Mutex<Option<(Turn, String, Duration)>>,
     lost: Mutex<Option<Lost>>,
+    /// Words of what the user says next that may be others.
+    doubtful: Mutex<Vec<String>>,
 }
 
 type Turn = tokio::task::JoinHandle<Result<TurnEnd>>;
@@ -154,7 +160,7 @@ const HEARD: &str = "Heard by a speech recogniser, which mixes up words that sou
 was said before, say it aloud to yourself and take the similar-sounding words that do.";
 
 /// The next message to the brain.
-fn message(words: &str, spoken: bool, place: Option<&str>, cut_off: Option<CutOff>, lost: Option<Lost>) -> String {
+fn message(words: &str, spoken: bool, place: Option<&str>, cut_off: Option<CutOff>, lost: Option<Lost>, doubtful: &[String]) -> String {
     let mut notes = Vec::new();
     if let Some(Lost(reply)) = lost.filter(|l| !l.0.trim().is_empty()) {
         let start: String = reply.trim().chars().take(GIVEN_BACK).collect();
@@ -163,7 +169,10 @@ fn message(words: &str, spoken: bool, place: Option<&str>, cut_off: Option<CutOf
     if let Some(CutOff(heard)) = cut_off {
         notes.push(match heard.trim() {
             "" => "The user cut in before hearing any of your last reply.".to_owned(),
-            h => format!("The user cut in. Of your last reply they heard only: \"{h}\""),
+            h => match h.char_indices().rev().nth(HEARD_LAST) {
+                Some((i, _)) => format!("The user cut in. The last they heard of your reply: \"…{}\"", &h[i..]),
+                None => format!("The user cut in. Of your last reply they heard only: \"{h}\""),
+            },
         });
     }
     if let Some(p) = place {
@@ -171,6 +180,9 @@ fn message(words: &str, spoken: bool, place: Option<&str>, cut_off: Option<CutOf
     }
     if spoken {
         notes.push(HEARD.to_owned());
+        if !doubtful.is_empty() {
+            notes.push(format!("It is not sure of: {}.", doubtful.join(", ")));
+        }
     }
     if notes.is_empty() { words.to_owned() } else { format!("({})\n\n{words}", notes.join(" ")) }
 }
@@ -200,7 +212,7 @@ pub async fn prepare(config: &Config) -> Result<(Stack, Arc<Boundary>)> {
 impl Assistant {
     /// `boundary` is the one the stack's reviewer goes by.
     pub fn new(stack: Stack, config: Config, boundary: Arc<Boundary>) -> Self {
-        Self { stack, config, boundary, ui: Arc::new(CurrentUi(RwLock::default())), parts: tokio::sync::OnceCell::new(), watch: Arc::default(), cut_off: Mutex::default(), cuts: AtomicU64::new(0), running_out: tokio::sync::Mutex::default(), lost: Mutex::default() }
+        Self { stack, config, boundary, ui: Arc::new(CurrentUi(RwLock::default())), parts: tokio::sync::OnceCell::new(), watch: Arc::default(), cut_off: Mutex::default(), cuts: AtomicU64::new(0), running_out: tokio::sync::Mutex::default(), lost: Mutex::default(), doubtful: Mutex::default() }
     }
 
     /// Has `watch` told what the hands do.
@@ -249,7 +261,7 @@ impl Assistant {
                     ui: self.ui.clone(),
                     config: AgentConfig { dry_run: self.config.dry_run, ..AgentConfig::default() },
                 };
-                let hands = Server::new(agent, self.boundary.clone(), self.watch.clone()).await;
+                let hands = Server::new(agent, self.boundary.clone(), self.watch.clone(), Some(s.speech.clone())).await;
                 let served = hands.serve().await?;
                 let setup = Setup {
                     command: self.config.copilot.clone(),
@@ -312,10 +324,14 @@ impl Assistant {
         self.cancel(brain, turn, said).await;
         let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner).take();
         let cut_off = self.cut_off.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let note = message("(They are still talking, and their words come next. Answer only: ok)", false, None, cut_off, lost);
+        let note = message("(They are still talking, and their words come next. Answer only: ok)", false, None, cut_off, lost, &[]);
         let Ok(note) = self.boundary.conceal(&note).await else { return };
         let (_, turn) = brain.prompt(note);
         *self.running_out.lock().await = Some((turn, String::new(), MEND));
+    }
+
+    fn doubts(&self) -> Vec<String> {
+        std::mem::take(&mut self.doubtful.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Makes way for the next prompt.
@@ -357,7 +373,7 @@ impl Assistant {
                 Some(b) => Some(format!("Know before you begin that {b} Use those, and do not try the screen. If only the screen would do, say so.")),
                 None => job.platform.apps().frontmost().ok().map(|a| format!("In front on the Mac: {}", a.name)),
             };
-            let text = self.boundary.conceal(&message(&next, spoken && !std::mem::take(&mut ours), place.as_deref(), cut_off, lost)).await;
+            let text = self.boundary.conceal(&message(&next, spoken && !std::mem::take(&mut ours), place.as_deref(), cut_off, lost, &self.doubts())).await;
             let text = text.map_err(|e| anyhow::anyhow!("what you said could not be checked for personal data: {e}"))?;
             let asked = std::time::Instant::now();
             let mut first = true;
@@ -384,7 +400,7 @@ impl Assistant {
                     }
                     Some(s) = job.steer.recv() => {
                         parts.hands.also(&s.text).await;
-                        let more = self.boundary.conceal(&message(&s.text, spoken, None, None, None)).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                        let more = self.boundary.conceal(&message(&s.text, spoken, None, None, None, &self.doubts())).await.map_err(|e| anyhow::anyhow!("{e}"))?;
                         if !talking && parts.brain.add(&more).await {
                             cuts = self.cuts.load(Ordering::Relaxed);
                             continue;
@@ -479,11 +495,15 @@ impl Assistant {
         if s.is_empty() {
             return;
         }
+        if !tone(&s).0.is_empty() {
+            tracing::debug!(tone = tone(&s).0, "a sentence of its own tone");
+        }
         ui.say(&s).await;
         if !said.is_empty() {
             said.push(' ');
         }
-        said.push_str(&s);
+        // The tone is for the voice only.
+        said.push_str(tone(&s).1);
     }
 }
 
@@ -492,6 +512,18 @@ impl Brain for Assistant {
     fn interrupted(&self, heard: &str) {
         self.cuts.fetch_add(1, Ordering::Relaxed);
         *self.cut_off.lock().unwrap_or_else(PoisonError::into_inner) = Some(CutOff(heard.to_owned()));
+    }
+
+    fn heard_only(&self, heard: &str) {
+        // Unless it was told already.
+        if let Some(c) = self.cut_off.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            tracing::debug!(guessed = %c.0, %heard, "heard until the cut");
+            heard.clone_into(&mut c.0);
+        }
+    }
+
+    fn doubtful(&self, words: &[String]) {
+        self.doubtful.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(words);
     }
 
     async fn run(&self, job: Job) -> Outcome {
@@ -551,14 +583,19 @@ mod tests {
 
     #[test]
     fn the_brain_is_told_what_was_heard_of_a_reply_that_was_cut_off() {
-        assert_eq!(message("hello", false, None, None, None), "hello");
-        assert!(message("hello", true, None, None, None).starts_with("(Heard by a speech recogniser"));
-        let m = message("and at sunset?", false, Some("In front on the Mac: Safari"), Some(CutOff("The sky is".into())), None);
+        assert_eq!(message("hello", false, None, None, None, &[]), "hello");
+        assert!(message("hello", true, None, None, None, &[]).starts_with("(Heard by a speech recogniser"));
+        let m = message("and at sunset?", false, Some("In front on the Mac: Safari"), Some(CutOff("The sky is".into())), None, &[]);
         assert!(m.starts_with("(The user cut in. Of your last reply they heard only: \"The sky is\" In front on the Mac: Safari.)"), "{m}");
         assert!(m.ends_with("\n\nand at sunset?"));
-        let m = message("go on", false, None, Some(CutOff("Once".into())), Some(Lost("Once upon a time".into())));
+        let m = message("go on", false, None, Some(CutOff("Once".into())), Some(Lost("Once upon a time".into())), &[]);
         assert!(m.contains("missing above. You were saying: \"Once upon a time…\"") && m.contains("heard only: \"Once\""), "{m}");
-        assert_eq!(message("hi", false, None, None, Some(Lost(String::new()))), "hi", "nothing was lost");
-        assert!(message("stop", false, None, Some(CutOff(" ".into())), None).contains("before hearing any"));
+        assert_eq!(message("hi", false, None, None, Some(Lost(String::new())), &[]), "hi", "nothing was lost");
+        assert!(message("stop", false, None, Some(CutOff(" ".into())), None, &[]).contains("before hearing any"));
+        let long = format!("Once. {}The end was", "And on it went. ".repeat(60));
+        let m = message("go on", false, None, Some(CutOff(long)), None, &[]);
+        assert!(m.contains("The end was\"") && !m.contains("Once.") && m.len() < 500, "{m}");
+        let m = message("write to Dena", true, None, None, None, &["Dena".into()]);
+        assert!(m.contains("not sure of: Dena."), "{m}");
     }
 }
