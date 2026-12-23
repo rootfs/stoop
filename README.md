@@ -19,42 +19,7 @@ Most desktop assistants build their own agent. Stoop does not: it hands every th
 [Copilot CLI](https://github.com/github/copilot-cli), a complete agent harness, and puts all of its own work into what a
 harness lacks: a voice, a face, and hands on your Mac.
 
-```mermaid
-flowchart LR
-    you(("You"))
-
-    subgraph stoop["🦅 Stoop · interaction and native UI, on your Mac"]
-        direction TB
-        voice["<b>Voice</b><br/>full duplex · interrupt any time<br/>local speech to text and back"]
-        ui["<b>Native UI</b><br/>Liquid Glass panel · menu bar<br/>⌥Space or “Hey Stoop”"]
-        gate["<b>Gate</b><br/>private data stays here<br/>risky actions are checked"]
-        hands["<b>Hands</b><br/>see, click, type · app tools<br/>served to Copilot as MCP"]
-    end
-
-    subgraph copilot["🧠 GitHub Copilot CLI · brain and control"]
-        direction TB
-        loop["<b>Agent loop</b><br/>plans, calls tools, recovers"]
-        models["<b>Models</b><br/>any that Copilot offers"]
-        memory["<b>Sessions</b><br/>memory that outlives a restart"]
-        mcp["<b>MCP and tools</b><br/>your servers, sub-agents, web"]
-        auth["<b>Account</b><br/>sign-in, plan, policy"]
-    end
-
-    mac["Your apps"]
-
-    you <--> voice
-    you <--> ui
-    voice --> gate
-    gate -- "words, over ACP" --> loop
-    loop -- "answer, spoken live" --> voice
-    loop -- "tool calls, over MCP" --> gate
-    gate --> hands
-    hands <--> mac
-    loop --- models
-    loop --- memory
-    loop --- mcp
-    loop --- auth
-```
+<p align="center"><img src="assets/architecture.png" width="900" alt="Architecture. Stoop, on your Mac, is interaction and native UI: voice, panel, a gate for private data and risky actions, and hands on your apps. GitHub Copilot CLI is brain and control: the agent loop with models, sessions, MCP servers and tools, and your account. Words go to Copilot over ACP; tool calls come back over MCP."></p>
 
 | | Copilot CLI | Stoop |
 |---|---|---|
