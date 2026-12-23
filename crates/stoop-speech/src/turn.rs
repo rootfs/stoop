@@ -17,6 +17,10 @@
 //!   [`crate::judge`]): the manager asks with [`TurnAction::JudgeInterruption`]
 //!   and waits for a [`TurnEvent::Verdict`]. Long speech takes the floor
 //!   without waiting for the verdict.
+//! - **Strangers** (a television, other people) do not have the floor. Whose
+//!   voice it is takes a second of speech to tell, so at first everyone is
+//!   taken for the user, and the floor is taken back from a stranger. Once
+//!   one has been heard, speech is weighed before it interrupts anything.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -64,6 +68,18 @@ pub struct TurnConfig {
     pub judge_timeout: Duration,
     /// Sample rate of the playback positions in reply events.
     pub playback_rate: u32,
+    /// Ask whose voice it is ([`TurnAction::Weigh`]).
+    pub weigh_voices: bool,
+    /// How much speech that takes, and how often it is asked again.
+    pub weigh_after: Duration,
+    /// How much will do when that was all.
+    pub weigh_least: Duration,
+    pub weigh_every: Duration,
+    /// A few words that cut in, too few to tell whose they are, are answered
+    /// only after this much silence: a stranger mostly goes on.
+    pub weigh_silence: Duration,
+    /// How long after a stranger was heard speech is weighed first.
+    pub wary_for: Duration,
 }
 
 impl Default for TurnConfig {
@@ -84,8 +100,23 @@ impl Default for TurnConfig {
             takeover_after: Duration::from_millis(1200),
             judge_timeout: Duration::from_millis(1500),
             playback_rate: stoop_core::model::REALTIME_SAMPLE_RATE,
+            weigh_voices: false,
+            weigh_after: Duration::from_millis(1000),
+            weigh_least: Duration::from_millis(800),
+            weigh_every: Duration::from_millis(500),
+            weigh_silence: Duration::from_millis(800),
+            wary_for: Duration::from_secs(20),
         }
     }
+}
+
+/// Whose voice speech is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whose {
+    User,
+    /// Too little to tell. Taken for the user's, but no proof that it is.
+    Unclear,
+    Stranger,
 }
 
 /// Inputs to [`TurnManager::handle`].
@@ -119,6 +150,11 @@ pub enum TurnEvent {
         id: u64,
         verdict: Interruption,
     },
+    /// Answer to [`TurnAction::Weigh`].
+    Weighed {
+        id: u64,
+        whose: Whose,
+    },
     /// The assistant began a reply.
     ReplyStarted,
     /// Text of the reply. It belongs to the audio pushed after it.
@@ -142,6 +178,11 @@ pub enum TurnAction {
     BeginUserAudio {
         from: Duration,
     },
+    /// Someone else has taken over from the user: what was said after `to` is
+    /// not theirs. The end of the turn follows.
+    TrimUserAudio {
+        to: Duration,
+    },
     /// The user finished: commit the audio and ask for a reply.
     EndUserTurn,
     /// The "turn" was noise: drop the audio streamed since `BeginUserAudio`.
@@ -159,6 +200,17 @@ pub enum TurnAction {
     JudgeInterruption {
         id: u64,
         context: JudgeContext,
+    },
+    /// Tell whether the speech from stream time `from` is a stranger's;
+    /// answer with `id`. `wary`: one was heard not long ago.
+    Weigh {
+        id: u64,
+        from: Duration,
+        wary: bool,
+    },
+    /// A stranger, who spoke from `from`, has paused.
+    Overheard {
+        from: Duration,
     },
     /// Barge-in: stop playback now, dropping queued audio.
     FlushPlayback,
@@ -183,6 +235,17 @@ enum User {
     Judging(Judging),
     /// Backchannel or echo: ignored until the VAD pauses.
     Ignoring,
+    /// Speech soon after a stranger's, not yet known to be the user's.
+    Unsure {
+        start: Duration,
+    },
+    /// The same, once they have paused: it hangs on whose it was.
+    Over {
+        start: Duration,
+    },
+    Stranger {
+        start: Duration,
+    },
     Speaking {
         start: Duration,
     },
@@ -293,6 +356,18 @@ pub struct TurnManager {
     user: User,
     reply: Option<Reply>,
     next_id: u64,
+    now: Duration,
+    /// The question whose voice it is, if one is open, and when the next is due.
+    weighing: Option<u64>,
+    weigh_at: Duration,
+    /// When this turn was last known to be the user's.
+    theirs_at: Option<Duration>,
+    /// This turn cut the assistant off.
+    cut_in: bool,
+    /// When the assistant last finished saying something.
+    said_at: Option<Duration>,
+    /// A stranger was heard not long before this.
+    wary_until: Duration,
 }
 
 impl TurnManager {
@@ -302,6 +377,13 @@ impl TurnManager {
             user: User::Idle,
             reply: None,
             next_id: 1,
+            now: Duration::ZERO,
+            weighing: None,
+            weigh_at: Duration::ZERO,
+            theirs_at: None,
+            cut_in: false,
+            said_at: None,
+            wary_until: Duration::ZERO,
         }
     }
 
@@ -332,7 +414,9 @@ impl TurnManager {
 
     pub fn handle(&mut self, now: Duration, event: TurnEvent) -> Vec<TurnAction> {
         let mut out = Vec::new();
+        self.now = now;
         match event {
+            TurnEvent::Weighed { id, whose } => self.on_weighed(id, whose, &mut out),
             TurnEvent::Frame { vad, echo_ref_dbfs } => self.on_frame(&vad, echo_ref_dbfs, &mut out),
             TurnEvent::Tick => {}
             TurnEvent::EndProbability { id, probability } => {
@@ -388,6 +472,7 @@ impl TurnManager {
     fn after(&mut self, now: Duration, out: &mut Vec<TurnAction>) {
         if self.reply.as_ref().is_some_and(Reply::finished) {
             self.reply = None;
+            self.said_at = Some(now);
             self.on_reply_finished(now, out);
         }
         match &mut self.user {
@@ -425,6 +510,97 @@ impl TurnManager {
             }
             _ => {}
         }
+        self.weigh(out);
+    }
+
+    /// Asks whose voice it is, when enough was said to tell.
+    fn weigh(&mut self, out: &mut Vec<TurnAction>) {
+        if !self.config.weigh_voices || self.weighing.is_some() || self.now < self.weigh_at {
+            return;
+        }
+        let from = match self.user {
+            // Someone else may have gone on where they stopped.
+            User::Speaking { start } if self.theirs_at.is_some() => start.max(self.lately()),
+            User::Speaking { start } | User::Unsure { start } if self.now >= start + self.config.weigh_after => start,
+            // The user may have begun to talk over them.
+            User::Stranger { start } => start.max(self.lately()),
+            _ => return,
+        };
+        let id = self.id();
+        self.weighing = Some(id);
+        out.push(TurnAction::Weigh { id, from, wary: self.wary() });
+    }
+
+    /// Enough speech to tell whose it is, up to now.
+    fn lately(&self) -> Duration {
+        self.now.saturating_sub(self.config.weigh_after * 3 / 2)
+    }
+
+    fn on_weighed(&mut self, id: u64, whose: Whose, out: &mut Vec<TurnAction>) {
+        if self.weighing != Some(id) {
+            return;
+        }
+        self.weighing = None;
+        self.weigh_at = self.now + self.config.weigh_every;
+        let stranger = match whose {
+            Whose::User => false,
+            Whose::Stranger => true,
+            Whose::Unclear if matches!(self.user, User::Over { .. }) => false,
+            // Asked again when they have said more. It proves nothing.
+            Whose::Unclear => return,
+        };
+        if stranger {
+            self.wary_until = self.now + self.config.wary_for;
+        }
+        match (self.user.clone(), stranger) {
+            (User::Speaking { .. } | User::Paused { .. }, true) if self.theirs_at.is_some() => {
+                let to = self.theirs_at.take().unwrap_or(self.now);
+                self.user = if matches!(self.user, User::Paused { .. }) { User::Idle } else { User::Stranger { start: to } };
+                out.push(TurnAction::TrimUserAudio { to });
+                out.push(TurnAction::EndUserTurn);
+            }
+            (User::Speaking { .. } | User::Paused { .. }, false) => self.theirs_at = Some(self.now),
+            (User::Speaking { start }, true) => {
+                self.user = User::Stranger { start };
+                out.push(TurnAction::DiscardUserAudio);
+            }
+            (User::Paused { start, .. }, true) => {
+                self.user = User::Idle;
+                out.push(TurnAction::DiscardUserAudio);
+                out.push(TurnAction::Overheard { from: start });
+            }
+            (User::Unsure { start }, true) => self.user = User::Stranger { start },
+            (User::Over { start }, true) => {
+                self.user = User::Idle;
+                out.push(TurnAction::Overheard { from: start });
+            }
+            (User::Over { start }, false) => {
+                self.barge_in(start, out);
+                self.theirs_at = (whose == Whose::User).then_some(self.now);
+            }
+            (User::Unsure { start }, false) => {
+                self.barge_in(start, out);
+                self.theirs_at = Some(self.now);
+            }
+            (User::Stranger { start }, false) => {
+                self.barge_in(start.max(self.lately()), out);
+                self.theirs_at = Some(self.now);
+            }
+            _ => {}
+        }
+    }
+
+    /// Speech from here on is a new stretch, of whoever.
+    fn weigh_anew(&mut self) {
+        self.weighing = None;
+        self.weigh_at = Duration::ZERO;
+        self.theirs_at = None;
+        // Between two sentences counts too.
+        self.cut_in = self.said_at.is_some_and(|t| self.now.saturating_sub(t) < Duration::from_secs(1));
+    }
+
+    fn wary(&self) -> bool {
+        self.config.weigh_voices && self.now < self.wary_until
     }
 
     fn on_reply_finished(&mut self, _now: Duration, out: &mut Vec<TurnAction>) {
@@ -495,12 +671,42 @@ impl TurnManager {
                     window.push_back((vad.at, good));
                     self.user = User::Candidate { window };
                     self.check_candidate(out);
+                } else if self.wary() {
+                    self.weigh_anew();
+                    self.user = User::Unsure { start: started };
                 } else {
+                    self.weigh_anew();
                     self.user = User::Speaking { start: started };
                     out.push(TurnAction::BeginUserAudio { from: started });
                 }
             }
             User::Idle => {}
+            User::Unsure { start } => {
+                if !vad.voiced {
+                    let start = *start;
+                    if stopped.saturating_sub(start) >= self.config.weigh_least {
+                        let id = self.id();
+                        self.weighing = Some(id);
+                        self.user = User::Over { start };
+                        out.push(TurnAction::Weigh { id, from: start, wary: self.wary() });
+                    } else {
+                        // Too short to tell. "Stop" has to work, whoever says it.
+                        self.barge_in(start, out);
+                    }
+                }
+            }
+            User::Over { start } => {
+                if vad.voiced {
+                    self.user = User::Unsure { start: *start };
+                }
+            }
+            User::Stranger { start } => {
+                if !vad.voiced {
+                    let from = *start;
+                    self.user = User::Idle;
+                    out.push(TurnAction::Overheard { from });
+                }
+            }
             User::Candidate { window } => {
                 if vad.voiced {
                     window.push_back((vad.at, good));
@@ -541,6 +747,12 @@ impl TurnManager {
                             pending: Some(id),
                             next_check: None,
                         };
+                        // Before the turn is taken for over.
+                        if self.config.weigh_voices && self.weighing.is_none() && self.weigh_at == Duration::ZERO && stopped.saturating_sub(start) >= self.config.weigh_least {
+                            let id = self.id();
+                            self.weighing = Some(id);
+                            out.push(TurnAction::Weigh { id, from: start, wary: self.wary() });
+                        }
                         out.push(TurnAction::PredictEndOfTurn { id });
                     }
                 }
@@ -571,7 +783,10 @@ impl TurnManager {
             .find(|(_, g)| *g)
             .map_or(Duration::ZERO, |(t, _)| *t);
         let heard = self.reply.as_ref().map_or(0, Reply::heard);
-        if !self.config.use_judge || heard == 0 {
+        self.weigh_anew();
+        if self.wary() {
+            self.user = User::Unsure { start };
+        } else if !self.config.use_judge || heard == 0 {
             // Nothing audible to backchannel to: the user simply speaks.
             self.barge_in(start, out);
         } else {
@@ -593,6 +808,7 @@ impl TurnManager {
             out.push(TurnAction::StopTranscribing);
         }
         if let Some(r) = self.reply.take() {
+            self.cut_in = true;
             out.push(TurnAction::FlushPlayback);
             if !r.generated {
                 out.push(TurnAction::CancelReply);
@@ -618,9 +834,10 @@ impl TurnManager {
         out: &mut Vec<TurnAction>,
     ) {
         let User::Paused {
+            start,
+            since,
             pending,
             next_check,
-            ..
         } = &mut self.user
         else {
             return;
@@ -629,7 +846,10 @@ impl TurnManager {
             return;
         }
         *pending = None;
+        let proven = !self.config.weigh_voices || self.theirs_at.is_some() || since.saturating_sub(*start) >= self.config.weigh_after;
+        let answer_at = *since + self.config.weigh_silence;
         match p {
+            Some(p) if p >= self.config.end_threshold && self.cut_in && !proven && now < answer_at => *next_check = Some(answer_at),
             Some(p) if p >= self.config.end_threshold => {
                 self.user = User::Idle;
                 out.push(TurnAction::EndUserTurn);
@@ -1036,6 +1256,168 @@ mod tests {
         assert_eq!(text, "Hello there. The weather");
         assert!(s.tm.user_has_floor());
         assert!(!s.tm.reply_active());
+    }
+
+    fn weighing() -> TurnConfig {
+        TurnConfig { weigh_voices: true, ..no_judge() }
+    }
+    fn weighs(actions: &[TurnAction]) -> Option<u64> {
+        actions.iter().find_map(|a| match a {
+            TurnAction::Weigh { id, .. } => Some(*id),
+            _ => None,
+        })
+    }
+    fn begins(actions: &[TurnAction]) -> bool {
+        has(actions, |a| matches!(a, TurnAction::BeginUserAudio { .. }))
+    }
+
+    #[test]
+    fn a_stranger_loses_the_floor_and_is_overheard() {
+        let mut s = Sim::new(weighing());
+        let a = s.speak(ms(900));
+        assert!(begins(&a) && weighs(&a).is_none(), "too little to tell: {a:?}");
+        let id = weighs(&s.speak(ms(200))).expect("asked");
+        let a = s.event(TurnEvent::Weighed { id, whose: Whose::Stranger });
+        assert_eq!(a, [TurnAction::DiscardUserAudio]);
+        assert!(!s.tm.user_has_floor());
+        // It can speak meanwhile, and is not cut off by them.
+        s.reply(0, &[("An answer. ", 5.0)]);
+        s.played(24_000);
+        let a = s.frames(ms(400), 0.95, -20.0, Some(-30.0));
+        assert!(!barged(&a), "{a:?}");
+        let a = s.silence(ms(100));
+        assert!(has(&a, |a| matches!(a, TurnAction::Overheard { .. })) && !has(&a, |a| *a == TurnAction::EndUserTurn), "{a:?}");
+        assert!(s.tm.reply_active());
+    }
+
+    #[test]
+    fn after_a_stranger_the_voice_is_weighed_before_it_interrupts() {
+        let mut s = Sim::new(weighing());
+        let id = weighs(&s.speak(ms(1100))).unwrap();
+        s.event(TurnEvent::Weighed { id, whose: Whose::Stranger });
+        s.silence(ms(300));
+        s.reply(0, &[("A long answer. ", 30.0)]);
+        s.played(24_000);
+        // They go on: nothing happens.
+        let a = s.frames(ms(1100), 0.95, -20.0, Some(-30.0));
+        assert!(!barged(&a) && !begins(&a), "{a:?}");
+        let id = weighs(&a).unwrap();
+        assert!(s.event(TurnEvent::Weighed { id, whose: Whose::Stranger }).is_empty());
+        s.silence(ms(300));
+        // The user cuts in: a second later it is theirs, from their first word.
+        let from = s.now;
+        let id = weighs(&s.frames(ms(1100), 0.95, -20.0, Some(-30.0))).unwrap();
+        let a = s.event(TurnEvent::Weighed { id, whose: Whose::User });
+        assert!(barged(&a) && has(&a, |a| *a == TurnAction::BeginUserAudio { from }), "{a:?}");
+        // Later on, cutting in is as quick as ever.
+        s.silence(ms(2000));
+        s.silence(Duration::from_secs(20));
+        s.reply(0, &[("Another. ", 30.0)]);
+        s.played(24_000);
+        assert!(barged(&s.frames(ms(200), 0.95, -20.0, Some(-30.0))));
+    }
+
+    #[test]
+    fn a_stranger_who_goes_on_where_the_user_stopped_ends_the_users_turn() {
+        let mut s = Sim::new(weighing());
+        let id = weighs(&s.speak(ms(1100))).unwrap();
+        assert!(s.event(TurnEvent::Weighed { id, whose: Whose::User }).is_empty());
+        let to = s.now;
+        let id = weighs(&s.speak(ms(600))).expect("asked again");
+        let a = s.event(TurnEvent::Weighed { id, whose: Whose::Stranger });
+        assert_eq!(a, [TurnAction::TrimUserAudio { to }, TurnAction::EndUserTurn], "what they said is kept");
+        assert!(!s.tm.user_has_floor());
+        assert!(has(&s.silence(ms(50)), |a| matches!(a, TurnAction::Overheard { .. })));
+    }
+
+    #[test]
+    fn a_few_words_that_cut_in_are_answered_once_it_is_clear_that_no_more_follow() {
+        for (goes_on, cut_in) in [(true, true), (false, true), (false, false)] {
+            let mut s = Sim::new(weighing());
+            s.speak(ms(100));
+            s.silence(Duration::from_secs(5));
+            if cut_in {
+                s.reply(0, &[("A long answer. ", 30.0)]);
+                s.played(24_000);
+            }
+            let a = s.frames(ms(600), 0.95, -20.0, Some(-30.0));
+            assert_eq!(barged(&a), cut_in, "silent at once");
+            let id = Sim::predicted(&s.silence(ms(50))).unwrap();
+            let a = s.event(TurnEvent::EndProbability { id, probability: 0.9 });
+            assert_eq!(a.contains(&TurnAction::EndUserTurn), !cut_in, "{a:?}");
+            if goes_on {
+                s.silence(ms(200));
+                let id = weighs(&s.speak(ms(600))).expect("it is all one stretch");
+                assert_eq!(s.event(TurnEvent::Weighed { id, whose: Whose::Stranger }), [TurnAction::DiscardUserAudio]);
+            } else if cut_in {
+                let id = Sim::predicted(&s.silence(ms(800))).expect("asked again");
+                assert!(s.event(TurnEvent::EndProbability { id, probability: 0.9 }).contains(&TurnAction::EndUserTurn));
+            }
+        }
+    }
+
+    #[test]
+    fn when_wary_a_phrase_is_weighed_whole_before_it_cuts_in() {
+        for (whose, cuts) in [(Whose::Stranger, false), (Whose::Unclear, true), (Whose::User, true)] {
+            let mut s = Sim::new(weighing());
+            let id = weighs(&s.speak(ms(1100))).unwrap();
+            s.event(TurnEvent::Weighed { id, whose: Whose::Stranger });
+            s.silence(ms(300));
+            s.reply(0, &[("A long answer. ", 30.0)]);
+            s.played(24_000);
+            let id = weighs(&s.frames(ms(1200), 0.95, -20.0, Some(-30.0))).unwrap();
+            s.event(TurnEvent::Weighed { id, whose: Whose::Unclear });
+            let a = s.frames(ms(50), 0.02, -70.0, Some(-30.0));
+            assert!(!barged(&a), "{a:?}");
+            let id = weighs(&a).expect("asked about all of it");
+            assert_eq!(barged(&s.event(TurnEvent::Weighed { id, whose })), cuts, "{whose:?}");
+        }
+    }
+
+    #[test]
+    fn a_voice_that_is_not_clear_yet_is_no_proof_of_the_user() {
+        let mut s = Sim::new(weighing());
+        let id = weighs(&s.speak(ms(1100))).unwrap();
+        s.event(TurnEvent::Weighed { id, whose: Whose::Unclear });
+        let id = weighs(&s.speak(ms(600))).unwrap();
+        let a = s.event(TurnEvent::Weighed { id, whose: Whose::Stranger });
+        assert_eq!(a, [TurnAction::DiscardUserAudio], "nothing of it is kept");
+    }
+
+    #[test]
+    fn a_few_words_are_weighed_once_they_are_over() {
+        let mut s = Sim::new(weighing());
+        s.speak(ms(900));
+        let a = s.silence(ms(50));
+        let id = weighs(&a).expect("asked");
+        assert!(matches!(a[..], [TurnAction::Weigh { .. }, TurnAction::PredictEndOfTurn { .. }]), "before the end is: {a:?}");
+        let a = s.event(TurnEvent::Weighed { id, whose: Whose::Stranger });
+        assert!(matches!(a[..], [TurnAction::DiscardUserAudio, TurnAction::Overheard { .. }]), "{a:?}");
+        let mut s = Sim::new(weighing());
+        s.speak(ms(500));
+        assert_eq!(weighs(&s.silence(ms(50))), None, "\"stop\"");
+    }
+
+    #[test]
+    fn a_short_word_interrupts_even_when_wary() {
+        let mut s = Sim::new(weighing());
+        let id = weighs(&s.speak(ms(1100))).unwrap();
+        s.event(TurnEvent::Weighed { id, whose: Whose::Stranger });
+        s.silence(ms(300));
+        s.reply(0, &[("A long answer. ", 30.0)]);
+        s.played(24_000);
+        s.frames(ms(450), 0.95, -20.0, Some(-30.0));
+        assert!(barged(&s.frames(ms(50), 0.02, -70.0, Some(-30.0))), "\"stop\"");
+    }
+
+    #[test]
+    fn the_user_is_heard_when_they_talk_over_a_stranger() {
+        let mut s = Sim::new(weighing());
+        let id = weighs(&s.speak(ms(1100))).unwrap();
+        s.event(TurnEvent::Weighed { id, whose: Whose::Stranger });
+        let id = weighs(&s.speak(ms(1000))).expect("asked again without a pause");
+        assert!(begins(&s.event(TurnEvent::Weighed { id, whose: Whose::User })));
+        assert!(s.tm.user_has_floor());
     }
 
     #[test]

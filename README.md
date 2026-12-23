@@ -40,6 +40,7 @@ No agent framework, no API keys, no second subscription: two open protocols,
 ## What it does
 
 - **Talks like a person.** It listens while it speaks and works. Cut in, correct it, or add to a request half-way.
+- **Listens to you.** It follows the voice that spoke first, not the television. Whoever says its name takes over.
 - **Mixes tools and screen.** Calls an app's MCP tools when it has them; otherwise reads the screen, clicks and types.
 - **Finishes the job.** When a step fails it looks at the screen, answers what is in the way, tries another way, or asks.
 - **Sleeps quietly.** Asleep, the microphone is closed and nothing runs; macOS itself listens for the phrase.

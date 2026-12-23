@@ -11,6 +11,7 @@
 //!   or let a backchannel pass.
 //! - [`judge`]: the model that decides whether speech over the assistant asks
 //!   it to stop.
+//! - [`speaker`]: tells one person's voice from another's.
 //! - [`voice`]: sentence segmentation and per-script voice routing for
 //!   streamed TTS.
 //! - [`driver`]: [`VoiceLoop`], gluing capture, VAD, the turn model and the
@@ -23,15 +24,17 @@ pub mod judge;
 pub mod resample;
 #[cfg(feature = "smart-turn")]
 pub mod smart_turn;
+#[cfg(feature = "smart-turn")]
+pub mod speaker;
 pub mod turn;
 pub mod vad;
 pub mod voice;
 
-pub use driver::{SpeechOutput, VoiceControl, VoiceEvent, VoiceLoop, VoiceLoopConfig};
+pub use driver::{SpeechOutput, Strangers, VoiceControl, VoiceEvent, VoiceLoop, VoiceLoopConfig};
 pub use judge::{ChatJudge, Interruption, InterruptionJudge, JudgeContext};
 #[cfg(feature = "smart-turn")]
 pub use smart_turn::{Accelerator, SmartTurn, SmartTurnOptions};
-pub use turn::{TurnAction, TurnConfig, TurnEvent, TurnManager};
+pub use turn::{TurnAction, TurnConfig, TurnEvent, TurnManager, Whose};
 pub use vad::{SpeechClassifier, Vad, VadConfig, VadFrame};
 pub use voice::{Script, SentenceSplitter, VoiceRouter, dominant_script};
 

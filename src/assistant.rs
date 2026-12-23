@@ -32,7 +32,8 @@ const WIND_DOWN: Duration = Duration::from_secs(3);
 /// has finished talking over it.
 const RUN_OUT: Duration = Duration::from_millis(1200);
 /// How long a reply that the user has talked over may take to end by itself.
-const LAST_WORDS: Duration = Duration::from_millis(600);
+/// Whether it is the user takes about a second to tell.
+const LAST_WORDS: Duration = Duration::from_millis(1200);
 /// How long telling the brain that it was cut off may take.
 const MEND: Duration = Duration::from_millis(2500);
 /// Sent before the user says anything, and heard by no one.
@@ -367,6 +368,8 @@ impl Assistant {
             let mut working = false;
             let mut cuts = self.cuts.load(Ordering::Relaxed);
             let mut talked_over: Option<std::time::Instant> = None;
+            // Written since someone cut in, and dropped if it was the user.
+            let mut held = String::new();
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             loop {
                 tokio::select! {
@@ -391,8 +394,13 @@ impl Assistant {
                         next = s.text;
                         continue 'turn;
                     }
-                    _ = tick.tick(), if talking && self.cuts.load(Ordering::Relaxed) != cuts => {
-                        if talked_over.get_or_insert_with(std::time::Instant::now).elapsed() > LAST_WORDS {
+                    _ = tick.tick(), if talking => {
+                        if self.cuts.load(Ordering::Relaxed) == cuts {
+                            talked_over = None;
+                            for s in sentences.push(&std::mem::take(&mut held)) {
+                                self.say(&job.ui, &s, &mut said).await;
+                            }
+                        } else if talked_over.get_or_insert_with(std::time::Instant::now).elapsed() > LAST_WORDS {
                             tracing::info!("stopped while the user talks");
                             self.mend(&parts.brain, turn, &said).await;
                             return Ok(Outcome::Replied(said));
@@ -406,10 +414,11 @@ impl Assistant {
                                 tracing::info!(ms = asked.elapsed().as_millis(), "first words");
                             }
                             // The user has talked over this.
+                            held.push_str(&w);
                             if self.cuts.load(Ordering::Relaxed) != cuts {
                                 continue;
                             }
-                            for s in sentences.push(&w) {
+                            for s in sentences.push(&std::mem::take(&mut held)) {
                                 spoke = std::time::Instant::now();
                                 self.say(&job.ui, &s, &mut said).await;
                             }
@@ -447,11 +456,30 @@ impl Assistant {
                     }
                 }
             }
+            let mut late = None;
+            if !held.is_empty() {
+                // The rest was written before it is known who cut in.
+                let until = std::time::Instant::now() + LAST_WORDS;
+                while late.is_none() && self.cuts.load(Ordering::Relaxed) != cuts && std::time::Instant::now() < until && !job.cancel.is_cancelled() {
+                    late = tokio::time::timeout(Duration::from_millis(50), job.steer.recv()).await.ok().flatten();
+                }
+                if self.cuts.load(Ordering::Relaxed) == cuts {
+                    for s in sentences.push(&held) {
+                        self.say(&job.ui, &s, &mut said).await;
+                    }
+                }
+            }
             if let Some(s) = sentences.finish().filter(|_| self.cuts.load(Ordering::Relaxed) == cuts) {
                 self.say(&job.ui, &s, &mut said).await;
             }
             tracing::info!(ms = asked.elapsed().as_millis(), "answered");
             let end = turn.await??;
+            // What they added just as it ended.
+            if let Some(s) = late.or_else(|| job.steer.try_recv().ok()) {
+                parts.hands.also(&s.text).await;
+                next = s.text;
+                continue 'turn;
+            }
             // Reporting that something failed is not the end of it: it is to
             // find out why, once, unless it has asked the user.
             let undone = parts.hands.left_undone();
@@ -490,6 +518,13 @@ impl Brain for Assistant {
     fn interrupted(&self, heard: &str) {
         self.cuts.fetch_add(1, Ordering::Relaxed);
         *self.cut_off.lock().unwrap_or_else(PoisonError::into_inner) = Some(CutOff(heard.to_owned()));
+    }
+
+    fn not_interrupted(&self) {
+        if self.cuts.load(Ordering::Relaxed) > 0 {
+            self.cuts.fetch_sub(1, Ordering::Relaxed);
+        }
+        *self.cut_off.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     async fn run(&self, job: Job) -> Outcome {

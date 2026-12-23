@@ -35,6 +35,15 @@ pub const SMART_TURN_V3_2_GPU: ModelAsset = ModelAsset {
     size: 32_411_198,
 };
 
+/// CAM++ of 3D-Speaker, trained on Chinese and English speakers, Apache-2.0,
+/// as sherpa-onnx publishes it.
+pub const SPEAKER_CAMPPLUS: ModelAsset = ModelAsset {
+    file_name: "3dspeaker-campplus-zh-en.onnx",
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+    sha256: "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
+    size: 28_281_165,
+};
+
 /// SHA-256 of a file, as lower-case hex.
 pub async fn sha256_file(path: &Path) -> Result<String, SpeechError> {
     let bytes = tokio::fs::read(path)
