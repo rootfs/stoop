@@ -13,7 +13,7 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message as Ws;
 use tokio_util::sync::CancellationToken;
-use stoop_core::model::{AudioStream, ModelError, ModelResult, SpeechToText, Transcript, Transport};
+use stoop_core::model::{AudioStream, ModelError, ModelResult, SpeechToText, Transcribe, Transcript, Transport};
 
 use crate::endpoint::Endpoint;
 use crate::openai::async_stream;
@@ -130,6 +130,13 @@ impl OpenAiStt {
                 None
             }
         }
+    }
+}
+
+#[async_trait]
+impl Transcribe for OpenAiStt {
+    async fn transcribe(&self, samples: &[f32], before: &str) -> ModelResult<String> {
+        OpenAiStt::transcribe(self, samples, before).await
     }
 }
 

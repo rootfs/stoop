@@ -43,6 +43,7 @@ No agent framework, no API keys, no second subscription: two open protocols,
 - **Mixes tools and screen.** Calls an app's MCP tools when it has them; otherwise reads the screen, clicks and types.
 - **Finishes the job.** When a step fails it looks at the screen, answers what is in the way, tries another way, or asks.
 - **Sleeps quietly.** Asleep, the microphone is closed and nothing runs; macOS itself listens for the phrase.
+- **Speaks your language**, or several in one sentence, in a voice whose manner you choose in plain words.
 - **Works with the lid closed**, through web pages, MCP servers and app tools.
 
 ## Install
@@ -51,15 +52,16 @@ Apple silicon, macOS 14 or later, about 6 GB of free memory for speech.
 
 1. Get the `.dmg` from [Releases](https://github.com/rootfs/stoop/releases) and drag Stoop to Applications.
 2. Install [Copilot CLI](https://github.com/github/copilot-cli), run `copilot`, and sign in with `/login`.
-3. Install [oMLX](https://github.com/jundot/omlx/releases), start its server on port 8000, and download
-   `Qwen3-ASR-1.7B-8bit` and `Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit` in it. They only hear and speak.
-4. Open Stoop, grant what it asks for, and press **⌥Space**. For a wake phrase, choose *Set Up “Hey Stoop”…* in its menu.
+3. Open Stoop, grant what it asks for, and press **⌥Space**. For a wake phrase, choose *Set Up “Hey Stoop”…* in its menu.
+
+The first start downloads the models that hear and speak (5.5 GB); until they are there, Stoop makes do with the plain
+voice and the dictation of macOS.
 
 If macOS cannot check the app, allow it once under System Settings → Privacy & Security → Open Anyway.
 
 ## Private and safe
 
-- **Audio never leaves the Mac.** Copilot gets text, and pictures of the app being worked on when it needs them.
+- **Audio never leaves the Mac**, unless you set up a voice server elsewhere. Copilot gets text, and pictures of the app being worked on when it needs them.
 - **Personal data is swapped for stand-ins** such as `[email-1]`, and put back only here. A model finds it and can miss some,
   so list apps and sites that must never be shown under `private`; mail, chat and password apps already are.
 - **Risky actions are checked.** Sending can be stopped by a word; paying needs your finger.
@@ -85,10 +87,15 @@ Copilot's own `web` and `task` (sub-agent) tools, work once named under `tools`.
 
 ```sh
 scripts/macos-app.sh       # build, sign and install the app and the stoop command
-scripts/speech-server.sh   # serve only the two speech models
 cargo test                 # needs no models
 ```
 
+Building needs Xcode and `cmake`, for [MLX](https://github.com/ml-explore/mlx). Hearing and speaking go through the first
+of three engines that works, in the order of `speech`: Qwen3 inside the app, a voice server with OpenAI's API if you set
+one up, or macOS itself.
+The first is [a crate of its own](crates/stoop-voice), for other projects to use.
+
 ## License
 
-[Apache 2.0](LICENSE). Stoop is an independent project, not affiliated with GitHub, OpenAI or Apple. A *stoop* is a falcon's dive.
+[Apache 2.0](LICENSE); the crates under [vendor](vendor) are from [OminiX-MLX](https://github.com/OminiX-ai/OminiX-MLX),
+MIT or Apache 2.0. Stoop is an independent project, not affiliated with GitHub, OpenAI or Apple. A *stoop* is a falcon's dive.

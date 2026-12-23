@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Kept as their authors wrote them, but for what their READMEs tell.
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2024"

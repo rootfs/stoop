@@ -276,7 +276,7 @@ mod tests {
             model: "tts".into(),
             voice: Some(name.into()),
             language: lang.into(),
-            expressive_tags: false,
+            expressive_tags: false, style: String::new(),
         }
     }
 

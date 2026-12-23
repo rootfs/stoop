@@ -9,6 +9,7 @@ use agent_client_protocol::v1::schema::StopReason as TurnEnd;
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
+use stoop_app::speech::Speech;
 use stoop_app::stack::Stack;
 use stoop_app::talk::{Brain, Job, Request};
 use stoop_core::agent::{Agent, AgentConfig, AgentEvent, AgentUi, CountdownEnd, Outcome, StopReason};
@@ -189,7 +190,8 @@ pub async fn prepare(config: &Config) -> Result<(Stack, Arc<Boundary>)> {
             }
         });
     }
-    let mut stack = stoop_app::stack::build(config.server_port, config.countdown, guards, judge).await?;
+    let speech = Speech::find(&config.speech, &config.voice_server()).await?;
+    let mut stack = stoop_app::stack::build(speech, config.countdown, guards, judge).await?;
     stack.platform = stoop_app::scope::limited(stack.platform, &config.apps)?;
     stack.gate.set_checks(config.safety);
     Ok((stack, boundary))

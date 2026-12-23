@@ -29,14 +29,13 @@ use tokio_util::sync::CancellationToken;
 use stoop::assistant::Assistant;
 use stoop::boundary::Boundary;
 use stoop::judge::Judge;
+use stoop_app::speech::{EngineKind, Speech, VoiceServer};
 use stoop_app::wake::Doze;
 use stoop::config::Config;
 use stoop_app::stack::{Stack, guards};
 use stoop_app::talk::{self, Speaker, TalkEvent, TalkOptions};
 use stoop_core::model::{TextToSpeech, Voice};
 use stoop_core::safety::{FileAudit, Gate, GateConfig, Policy};
-use stoop_models::discovery::discover;
-use stoop_models::OpenAiTts;
 use stoop_platform::{
     AccessibilityTree, AppInfo, Approval, Apps, AudioDevice, AudioFormat, AudioFrame, Capabilities, DeviceChange,
     DuplexAudio, Element, ElementAction, ElementId, ElementTree, FocusContext, Grant, InputScope, InputSynth, KeyOp,
@@ -336,10 +335,8 @@ impl UserPresence for Nobody {
 
 // ------------------------------------------------------------ the run
 
-const TTS: &str = "Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit";
-
-async fn synth(tts: &OpenAiTts, text: &str, voice: &str) -> (u32, Vec<f32>) {
-    let v = Voice { model: TTS.into(), voice: Some(voice.into()), language: String::new(), expressive_tags: false };
+async fn synth(tts: &dyn TextToSpeech, text: &str, voice: &str) -> (u32, Vec<f32>) {
+    let v = Voice { model: String::new(), voice: Some(voice.into()), language: String::new(), expressive_tags: false, style: String::new() };
     let mut s = tts.speak(text, &v, CancellationToken::new()).await.unwrap();
     let (mut rate, mut out) = (0, Vec::new());
     while let Some(p) = s.next().await {
@@ -386,11 +383,10 @@ fn ms(d: Duration) -> u128 {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Copilot CLI signed in, the local model server, the guard models and Smart Turn"]
+#[ignore = "needs Copilot CLI signed in, the speech models, the guard models and Smart Turn"]
 async fn a_spoken_conversation_that_can_be_cut_into_and_added_to() {
     let _ = std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR"));
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
-    let server = discover(&[8000], None).await.into_iter().next().expect("no model server on port 8000");
     let mut config = Config::default();
     if let Ok(m) = std::env::var("STOOP_MODEL") {
         config.model = m;
@@ -403,8 +399,14 @@ async fn a_spoken_conversation_that_can_be_cut_into_and_added_to() {
     let gate = Arc::new(Gate::new(Policy::builtin(), pii.clone(), judge, GateConfig::default()));
     let audit = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("audit.jsonl");
     let audit = Arc::new(FileAudit::open(&audit, Duration::from_secs(3600)).unwrap());
-    let tts = OpenAiTts::new(server.endpoint.clone());
-    let stack = Stack { platform: Arc::new(Os), gate, pii, injection, audit, server };
+    // STOOP_SPEECH=http://127.0.0.1:8000/v1 has it all go through a server.
+    let (order, server) = match std::env::var("STOOP_SPEECH") {
+        Ok(url) => (EngineKind::Server, VoiceServer { url, ..VoiceServer::default() }),
+        Err(_) => (EngineKind::Stoop, VoiceServer::default()),
+    };
+    let voices = Speech::find(&[order], &server).await.unwrap();
+    let tts = voices.speaking.clone();
+    let stack = Stack { platform: Arc::new(Os), gate, pii, injection, audit, speech: voices };
 
     let lines = [
         ("chatter", "Hey, stop that. I told him the meeting is on Thursday, and could you open the window?"),
@@ -512,7 +514,13 @@ async fn a_spoken_conversation_that_can_be_cut_into_and_added_to() {
     let (i, spoke, _) = wait_for(&log, from, 60, speaking).await.expect("said nothing");
     wire.speak(&speech["add"]);
     wait_for(&log, i, 90, |e| matches!(e, TalkEvent::TaskFinished { .. })).await.expect("task not finished");
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    // What was added may be a task of its own.
+    for _ in 0..80 {
+        if DOC.lock().unwrap().to_lowercase().contains("milk") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     wait_for(&log, i, 60, finished).await;
     let doc = DOC.lock().unwrap().clone();
     report.push(format!("task: first audio {} ms, said {:?}, document {doc:?}", ms(spoke.saturating_duration_since(end)), spoken_since(&log, from)));

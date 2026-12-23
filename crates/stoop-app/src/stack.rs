@@ -1,17 +1,20 @@
 //! Builds the assistant from what this machine has: the platform, the models
-//! the local server offers, the on-device safety checks and memory.
+//! it hears and speaks with, the on-device safety checks and memory.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+#[cfg(not(target_os = "macos"))]
+use anyhow::bail;
+use anyhow::{Context, Result, anyhow};
 use stoop_core::safety::{AlignmentReviewer, FileAudit, Gate, GateConfig, InjectionDetector, PiiDetector, Policy};
 use stoop_guard::{
     CachedInjection, InjectionClassifier, InjectionClassifierConfig, ModelSpec, PatternPiiDetector, PrivacyFilter,
     PrivacyFilterConfig, UnionPiiDetector,
 };
-use stoop_models::discovery::{Kind, Server, discover};
 use stoop_platform::Platform;
+
+use crate::speech::Speech;
 
 /// Distinct screen chunks whose injection score is remembered.
 const INJECTION_CACHE: usize = 512;
@@ -26,8 +29,8 @@ pub struct Stack {
     pub pii: Arc<dyn PiiDetector>,
     pub injection: Arc<dyn InjectionDetector>,
     pub audit: Arc<FileAudit>,
-    /// The model server and what it offers (for the voice models).
-    pub server: Server,
+    /// What it hears and speaks with.
+    pub speech: Speech,
 }
 
 impl std::fmt::Debug for Stack {
@@ -111,17 +114,9 @@ pub async fn guards() -> Result<Guards> {
 /// The on-device detectors, as [`guards`] loads them.
 pub type Guards = (Arc<dyn PiiDetector>, Arc<dyn InjectionDetector>);
 
-pub async fn build(server_port: u16, countdown_seconds: u32, (pii, injection): Guards, reviewer: Arc<dyn AlignmentReviewer>) -> Result<Stack> {
+pub async fn build(speech: Speech, countdown_seconds: u32, (pii, injection): Guards, reviewer: Arc<dyn AlignmentReviewer>) -> Result<Stack> {
     let platform = platform().await?;
-    let Some(server) = discover(&[server_port], None).await.into_iter().next() else {
-        bail!("no speech server is answering on port {server_port}");
-    };
-    for (kind, what) in [(Kind::Transcription, "recogniser"), (Kind::Speech, "voice")] {
-        if !server.models.iter().any(|m| m.kind == kind) {
-            bail!("the speech server on port {server_port} has no {what}");
-        }
-    }
     let gate = Arc::new(Gate::new(Policy::builtin(), pii.clone(), reviewer, GateConfig { countdown_seconds, ..GateConfig::default() }));
     let audit = FileAudit::open(&crate::paths::data_dir()?.join("audit.jsonl"), AUDIT_RETENTION).context("opening the audit log")?;
-    Ok(Stack { platform, gate, pii, injection, audit: Arc::new(audit), server })
+    Ok(Stack { platform, gate, pii, injection, audit: Arc::new(audit), speech })
 }

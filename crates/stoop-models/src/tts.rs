@@ -38,8 +38,6 @@ impl std::fmt::Debug for ReferenceClip {
 
 #[derive(Debug)]
 pub struct OpenAiTts {
-    /// How everything is spoken, for models that take directions.
-    style: Option<String>,
     endpoint: Endpoint,
     /// Voice name → reference clip, for voices that are clones.
     clips: HashMap<String, ReferenceClip>,
@@ -51,20 +49,12 @@ pub struct OpenAiTts {
 
 impl OpenAiTts {
     pub fn new(endpoint: Endpoint) -> Self {
-        Self { style: None, endpoint, clips: HashMap::new(), no_stream: Default::default(), streaming_interval: None }
+        Self { endpoint, clips: HashMap::new(), no_stream: Default::default(), streaming_interval: None }
     }
 
     #[must_use]
     pub fn with_clip(mut self, voice: impl Into<String>, clip: ReferenceClip) -> Self {
         self.clips.insert(voice.into(), clip);
-        self
-    }
-
-    /// Speaks everything in this manner, so that one sentence sounds like the
-    /// next: each is made on its own.
-    #[must_use]
-    pub fn in_style(mut self, style: impl Into<String>) -> Self {
-        self.style = Some(style.into()).filter(|s| !s.trim().is_empty());
         self
     }
 
@@ -97,8 +87,9 @@ impl OpenAiTts {
             Some((name, None)) => b["voice"] = json!(name),
             None => {}
         }
-        if let Some(s) = &self.style {
-            b["instructions"] = json!(s);
+        // For models that take directions.
+        if !voice.style.is_empty() {
+            b["instructions"] = json!(voice.style);
         }
         if stream && let Some(i) = self.streaming_interval {
             b["streaming_interval"] = json!(i);
@@ -320,10 +311,13 @@ mod tests {
     fn cloned_voices_send_their_clip_from_memory() {
         let e = Endpoint::new("http://127.0.0.1:8000/v1", false).unwrap();
         let t = OpenAiTts::new(e).with_clip("me", ReferenceClip { wav: Arc::from(vec![1u8]), transcript: Some("hi".into()) });
-        let v = Voice { model: "m".into(), voice: Some("me".into()), language: "en".into(), expressive_tags: true };
+        let v = Voice { model: "m".into(), voice: Some("me".into()), language: "en".into(), expressive_tags: true, style: String::new() };
         let b = t.body("Hello", &v, true);
         assert_eq!((b["ref_audio"].as_str(), b["voice"].as_str(), b["stream"].as_bool()), (Some("AQ=="), None, Some(true)));
         let named = Voice { voice: Some("Chelsie".into()), ..v };
         assert_eq!(t.body("Hello", &named, false)["voice"], "Chelsie");
+        assert!(t.body("Hello", &named, false).get("instructions").is_none());
+        let gentle = Voice { style: "gentle".into(), ..named };
+        assert_eq!(t.body("Hello", &gentle, false)["instructions"], "gentle");
     }
 }

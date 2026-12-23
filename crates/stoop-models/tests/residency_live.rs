@@ -25,7 +25,7 @@ const FISH: &str = "fish-audio-drama-3-4bit";
 const GB: f64 = (1u64 << 30) as f64;
 
 fn voice(model: &str, name: Option<&str>) -> Voice {
-    Voice { model: model.into(), voice: name.map(Into::into), language: "en".into(), expressive_tags: false }
+    Voice { model: model.into(), voice: name.map(Into::into), language: "en".into(), expressive_tags: false, style: String::new() }
 }
 
 fn langs(l: &[&str]) -> Vec<String> {
