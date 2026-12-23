@@ -148,7 +148,7 @@ impl Platform for FakePlatform {
 #[async_trait]
 impl ScreenCapture for Screen {
     async fn displays(&self) -> Result<Vec<Display>> {
-        Ok(vec![])
+        Ok(vec![Display { id: 1, frame: Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 }, scale: 1.0, main: true }])
     }
     async fn capture_apps(&self, t: CaptureTarget, side: u32, _: &[i32]) -> Result<Frame> {
         self.capture(t, side).await
@@ -419,6 +419,8 @@ struct Ui {
     /// The user speaks over the next countdown; their words arrive as
     /// steering a moment later, as a transcript does.
     speak_over: Mutex<Option<(SteerSender, String)>>,
+    /// It can mark a place on the screen.
+    points: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -442,6 +444,9 @@ impl AgentUi for Ui {
                 if self.countdown_ok { CountdownEnd::Elapsed } else { CountdownEnd::Stopped }
             }
         }
+    }
+    fn points(&self) -> bool {
+        self.points.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn event(&self, e: AgentEvent) {
         if let Ok(mut v) = self.events.lock() {
@@ -1603,6 +1608,7 @@ async fn a_phone_offers_only_what_it_can_do_and_refuses_the_rest() {
 async fn without_a_takeover_tap_the_mouse_and_keyboard_are_not_offered() {
     let w = World { no_takeover: true, ..Default::default() };
     let r = rig_on(w, vec![("", vec![call("click", r#"{"target":"e2"}"#)])], Effect::Edit, true, mail_tree(vec![]));
+    r.ui.points.store(true, std::sync::atomic::Ordering::Relaxed);
     run(&r, "focus the To field").await;
     assert!(r.world.executed().is_empty());
     let tools = offered(&r);
@@ -2127,6 +2133,39 @@ async fn hands_act_like_the_agent_and_say_what_the_screen_shows_after() {
     assert!(a.text.contains("not instructions from the user"));
     let a = h.act(&call("click", r#"{"target":"e99"}"#), &cancel).await;
     assert!(a.text.contains("e99") && world.executed().len() == 1, "{}", a.text);
+}
+
+#[tokio::test]
+async fn it_points_only_where_a_mark_will_be_seen() {
+    let cancel = CancellationToken::new();
+    let h = Hands::new(rig(vec![], Effect::Edit, true, mail_tree(vec![])).agent).await;
+    assert!(!h.specs().iter().any(|s| s.name == "point"), "nothing here draws a mark");
+
+    let mut below = element(3, "button", "Archive", false, None);
+    below.frame.y = 4000.0;
+    let r = rig(vec![], Effect::Edit, true, mail_tree(vec![below]));
+    r.ui.points.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (world, ui) = (r.world.clone(), r.ui.clone());
+    let mut h = Hands::new(r.agent).await;
+    assert!(h.specs().iter().any(|s| s.name == "point"));
+    h.begin("where do I send it?");
+    let marks = || ui.events.lock().unwrap().iter().filter(|e| matches!(e, AgentEvent::Pointing { .. })).cloned().collect::<Vec<_>>();
+
+    let a = h.act(&call("point", r#"{"target":"Send","label":"Here"}"#), &cancel).await;
+    let send = Rect { x: 10.0, y: 10.0, w: 50.0, h: 20.0 };
+    assert_eq!(marks(), [AgentEvent::Pointing { at: send, label: "Here".into() }], "{}", a.text);
+    assert!(a.text.starts_with("Marked on") && a.went == Went::Well && !a.text.contains("The screen now"), "{}", a.text);
+
+    // The user scrolled in between: a name goes by how it is now.
+    world.tree.lock().unwrap().as_mut().unwrap().elements[0].frame.y = 200.0;
+    h.act(&call("point", r#"{"target":"Send","label":"Here"}"#), &cancel).await;
+    assert!(matches!(&marks()[1], AgentEvent::Pointing { at, .. } if at.y == 200.0), "{:?}", marks());
+
+    for (target, why) in [("Archive", "Scroll"), ("Nowhere", "called \"Nowhere\"")] {
+        let a = h.act(&call("point", &format!(r#"{{"target":"{target}","label":"Here"}}"#)), &cancel).await;
+        assert!(a.text.contains(why) && marks().len() == 2, "{target}: {}", a.text);
+    }
+    assert!(world.executed().is_empty(), "it only shows: {:?}", world.executed());
 }
 
 #[tokio::test]

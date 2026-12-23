@@ -5,6 +5,7 @@
 //! own threads and is only told and asked through channels.
 #![allow(unsafe_code)]
 
+mod marks;
 mod orb;
 mod panel;
 pub mod session;
@@ -34,8 +35,9 @@ use stoop_core::safety::Checks;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::config::{self, Config};
-use crate::doing::Watch;
+use crate::doing::{Mark, Watch};
 use crate::level::Levels;
+use marks::Marks;
 use panel::{Ask, Panel};
 use session::{Command, Event};
 use state::{Phase, State};
@@ -49,6 +51,8 @@ struct App {
     state: RefCell<State>,
     events: RefCell<UnboundedReceiver<Event>>,
     doing: RefCell<UnboundedReceiver<String>>,
+    pointed: RefCell<UnboundedReceiver<Mark>>,
+    marks: Marks,
     commands: UnboundedSender<Command>,
     levels: Arc<Levels>,
     watch: Arc<Watch>,
@@ -183,7 +187,12 @@ impl App {
             Phase::Listening => self.levels.mic() * 0.35,
             _ => 0.0,
         };
-        self.panel.draw(&s, f64::from(level), self.watch.acting(), now, dt)
+        let acting = self.watch.acting();
+        let new = std::iter::from_fn(|| self.pointed.borrow_mut().try_recv().ok()).collect();
+        let marked = self.marks.frame(new, acting, s.phase() == Phase::Speaking, s.user_talks(), now);
+        let next = self.panel.draw(&s, f64::from(level), acting, now, dt);
+        // Marks have to be taken away in time, whatever the panel does.
+        if marked { Some(next.unwrap_or(0.1).min(0.1)) } else { next }
     }
 }
 
@@ -209,7 +218,7 @@ fn animate(app: Rc<App>) {
         None => {
             IDLE.store(true, Ordering::Release);
             // Whatever came in just now found it busy.
-            if app.events.borrow().is_empty() || !IDLE.swap(false, Ordering::AcqRel) {
+            if app.events.borrow().is_empty() && app.pointed.borrow().is_empty() || !IDLE.swap(false, Ordering::AcqRel) {
                 return;
             }
             0.0
@@ -391,6 +400,7 @@ pub struct Wires {
     pub events: UnboundedReceiver<Event>,
     pub commands: UnboundedSender<Command>,
     pub doing: UnboundedReceiver<String>,
+    pub pointed: UnboundedReceiver<Mark>,
     pub watch: Arc<Watch>,
     pub levels: Arc<Levels>,
 }
@@ -428,6 +438,8 @@ pub fn show(w: Wires, sleep_after: Option<Duration>, safety: Checks, hot_key: bo
         state: RefCell::new(State::new(now)),
         events: RefCell::new(w.events),
         doing: RefCell::new(w.doing),
+        pointed: RefCell::new(w.pointed),
+        marks: Marks::new(),
         commands: w.commands,
         levels: w.levels,
         watch: w.watch,
@@ -464,8 +476,13 @@ pub fn run(config: Config) -> Result<()> {
     let (event_tx, events) = unbounded_channel();
     let (commands, command_rx) = unbounded_channel();
     let (doing_tx, doing) = unbounded_channel();
-    let watch = Arc::new(Watch::telling(move |d| {
+    let (mark, pointed) = unbounded_channel();
+    let watch = Watch::telling(move |d| {
         let _ = doing_tx.send(d);
+    });
+    let watch = Arc::new(watch.marking(move |m| {
+        let _ = mark.send(m);
+        ring();
     }));
     let levels = Arc::new(Levels::default());
     let sleep_after = Some(config.sleep_after).filter(|s| *s > 0).map(Duration::from_secs);
@@ -474,5 +491,5 @@ pub fn run(config: Config) -> Result<()> {
     let safety = config.safety;
     session::start(config, watch.clone(), levels.clone(), event_tx, command_rx);
     let _ = commands.send(Command::Prepare);
-    show(Wires { events, commands, doing, watch, levels }, sleep_after, safety, true)
+    show(Wires { events, commands, doing, pointed, watch, levels }, sleep_after, safety, true)
 }

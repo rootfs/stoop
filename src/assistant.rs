@@ -20,7 +20,7 @@ use stoop_speech::SentenceSplitter;
 use crate::boundary::Boundary;
 use crate::brain::{Approve, Copilot, Event, Setup};
 use crate::config::Config;
-use crate::doing::{Watch, aloud, still};
+use crate::doing::{Mark, Watch, aloud, still};
 use crate::judge::Judge;
 use crate::hands::{NAME, Served, Server};
 
@@ -46,7 +46,8 @@ const OTHER_TOOLS: u32 = 3;
 
 /// The UI of whichever request is running, and where it asks for approval.
 type Now = (Arc<dyn AgentUi>, Arc<dyn Platform>);
-struct CurrentUi(RwLock<Option<Now>>);
+#[derive(Default)]
+struct CurrentUi(RwLock<Option<Now>>, Arc<Watch>);
 
 impl CurrentUi {
     fn get(&self) -> Option<Arc<dyn AgentUi>> {
@@ -78,7 +79,13 @@ impl AgentUi for CurrentUi {
             None => CountdownEnd::Stopped,
         }
     }
+    fn points(&self) -> bool {
+        self.1.marks()
+    }
     fn event(&self, e: AgentEvent) {
+        if let AgentEvent::Pointing { at, label } = &e {
+            self.1.mark(Mark { at: *at, label: label.clone() });
+        }
         if let Some(ui) = self.get() {
             ui.event(e);
         }
@@ -198,12 +205,13 @@ pub async fn prepare(config: &Config) -> Result<(Stack, Arc<Boundary>)> {
 impl Assistant {
     /// `boundary` is the one the stack's reviewer goes by.
     pub fn new(stack: Stack, config: Config, boundary: Arc<Boundary>) -> Self {
-        Self { stack, config, boundary, ui: Arc::new(CurrentUi(RwLock::default())), parts: tokio::sync::OnceCell::new(), watch: Arc::default(), cut_off: Mutex::default(), cuts: AtomicU64::new(0), running_out: tokio::sync::Mutex::default(), lost: Mutex::default() }
+        Self { stack, config, boundary, ui: Arc::default(), parts: tokio::sync::OnceCell::new(), watch: Arc::default(), cut_off: Mutex::default(), cuts: AtomicU64::new(0), running_out: tokio::sync::Mutex::default(), lost: Mutex::default() }
     }
 
     /// Has `watch` told what the hands do.
     #[must_use]
     pub fn watched(mut self, watch: Arc<Watch>) -> Self {
+        self.ui = Arc::new(CurrentUi(RwLock::default(), watch.clone()));
         self.watch = watch;
         self
     }

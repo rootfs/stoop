@@ -476,6 +476,11 @@ impl Hands {
             {
                 return self.wait_for(&words, cancel).await;
             }
+            // The user may have scrolled since it was last looked at. Ids hold
+            // only for that look, names for this one too.
+            if call.name == "point" && !names::is_id(target(&call).trim()) {
+                self.obs = None;
+            }
             if let Err(why) = self.settle_names(&mut call, cancel).await {
                 let screen = self.obs.as_ref().map(|o| format!("\n\nThe screen now:\n{}{UNTRUSTED_NOTE}", o.outline())).unwrap_or_default();
                 return Acted { text: format!("Failed: {why}.{screen}"), ended: None, went: Went::Badly };
@@ -548,11 +553,21 @@ impl Hands {
                 went = Went::Unseen;
                 (m, None)
             }
-            StepResult::Acknowledged(m) => (m, None),
+            StepResult::Acknowledged(m) => {
+                if call.name == "point" {
+                    went = Went::Well;
+                }
+                (m, None)
+            }
             StepResult::Finish(o) => (format!("The task ends here: {o:?}"), Some(o)),
         };
         if ended.is_none() && self.blocks >= self.agent.config.max_blocks {
             text.push_str(" That was blocked for safety more than once. Stop, and tell the user what you could not do.");
+        }
+        // Nothing was done to the screen, so what is known of it holds.
+        if call.name == "point" {
+            self.obs = Some(obs);
+            return Acted { text, ended, went };
         }
         let was = obs.seen();
         if !needs_screen {
@@ -596,4 +611,9 @@ impl Hands {
         }
         Acted { text, ended, went }
     }
+}
+
+fn target(call: &ToolCall) -> String {
+    let args = serde_json::from_str::<serde_json::Value>(&call.arguments).unwrap_or_default();
+    args["target"].as_str().unwrap_or_default().to_owned()
 }

@@ -7,7 +7,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
 use std::hash::{Hash as _, Hasher as _};
 
-use stoop_platform::{Dialog, AppInfo, AppWindow, Element, ElementTree, FocusContext, Frame, Point};
+use stoop_platform::{Dialog, AppInfo, AppWindow, Element, ElementTree, FocusContext, Frame, Point, Rect};
 
 use super::tools::Target;
 use crate::safety::Origin;
@@ -25,6 +25,8 @@ const MAX_CHANGE: usize = 80;
 /// Most windows listed; the rest are far back and rarely wanted.
 pub const MAX_WINDOWS: usize = 12;
 const MAX_DIALOG: usize = 400;
+/// How wide a mark at a mere point of the picture is.
+const SPOT: f64 = 36.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct Observation {
@@ -213,6 +215,15 @@ impl Observation {
                 }
                 Ok(f.to_global(x, y))
             }
+        }
+    }
+
+    /// Target → the part of the screen it takes up.
+    pub fn outline_of(&self, t: Target) -> Result<Rect, ResolveError> {
+        match self.element(t) {
+            Some(e) => Ok(e.frame),
+            // A place in the picture has no size of its own.
+            None => self.resolve(t).map(|p| Rect { x: p.x - SPOT / 2.0, y: p.y - SPOT / 2.0, w: SPOT, h: SPOT }),
         }
     }
 

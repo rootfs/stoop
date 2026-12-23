@@ -188,6 +188,11 @@ impl State {
         }
     }
 
+    /// The user is saying something, and it is words.
+    pub fn user_talks(&self) -> bool {
+        self.hearing && self.words
+    }
+
     /// The user pressed stop.
     pub fn stop(&mut self, now: Instant) {
         self.said.retain(|s| s.spoken);

@@ -215,6 +215,7 @@ tools with its arguments. They run in order and stop at the first that does not 
                     "for": { "type": "string", "description": "For wait: words to wait for." },
                     "app": { "type": "string", "description": "For answer." },
                     "button": { "type": "string", "description": "For answer." },
+                    "label": { "type": "string", "description": "For point." },
                 } },
             } } }),
             false,
@@ -350,7 +351,7 @@ tools with its arguments. They run in order and stop at the first that does not 
             (job.cancel.clone(), job.ended.clone(), job.speaking.clone(), job.added.subscribe())
         };
         // Looking changes nothing, so it need not wait.
-        let looks = matches!(name, LOOK | PICTURE | "more") || name.starts_with("web__");
+        let looks = matches!(name, LOOK | PICTURE | "more" | "point") || name.starts_with("web__");
         if !looks && let Some(first) = hear_out(speaking, added, &cancel).await {
             return vec![ContentBlock::text(first)];
         }
