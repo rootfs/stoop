@@ -15,7 +15,7 @@ fn model(name: &str) -> PathBuf {
 }
 
 fn calm() -> Manner {
-    Manner { style: "Speak in a calm, warm, friendly and steady voice, at an even, natural pace.".into(), ..Manner::default() }
+    Manner { style: "Speak in a calm, warm, friendly and steady voice, at an even, natural pace.".into(), seed: Some(1), ..Manner::default() }
 }
 
 /// To 16 kHz, well enough for a recogniser.
