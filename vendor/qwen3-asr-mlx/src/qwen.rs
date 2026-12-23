@@ -4,7 +4,7 @@
 //! All dimensions are parsed from `config.json`.
 
 use crate::error::Result;
-use mlx_rs_core::{initialize_rope, KeyValueCache, KVCache};
+use mlx_rs_core::initialize_rope;
 use mlx_rs::fast::ScaledDotProductAttentionMask;
 use mlx_rs::builder::Builder;
 use mlx_rs::macros::ModuleParameters;
@@ -75,6 +75,50 @@ pub fn convert_rope_scaling(
     })
 }
 
+/// Keys and values of what a layer has read. It can go back.
+#[derive(Debug, Clone, Default)]
+pub struct Cache {
+    both: Option<(Array, Array)>,
+    len: i32,
+}
+
+impl Cache {
+    /// Room is made for this many more at a time.
+    const STEP: i32 = 256;
+
+    pub fn len(&self) -> i32 {
+        self.len
+    }
+
+    /// Forgets all but the first `len`.
+    pub fn keep(&mut self, len: i32) {
+        self.len = self.len.min(len);
+    }
+
+    fn add(&mut self, k: Array, v: Array) -> std::result::Result<(Array, Array), mlx_rs::error::Exception> {
+        use mlx_rs::ops::indexing::{IndexOp, TryIndexMutOp};
+        let (from, to) = (self.len, self.len + k.shape()[2]);
+        let room = |a: &Array| -> std::result::Result<Array, mlx_rs::error::Exception> {
+            let s = a.shape();
+            mlx_rs::ops::zeros_dtype(&[s[0], s[1], (to - from + Self::STEP) / Self::STEP * Self::STEP, s[3]], a.dtype())
+        };
+        let (mut keys, mut values) = match self.both.take() {
+            None => (room(&k)?, room(&v)?),
+            Some((keys, values)) if keys.shape()[2] < to => {
+                let grown = |old: &Array, new: &Array| mlx_rs::ops::concatenate_axis(&[&old.index((.., .., ..from, ..)), &room(new)?], 2);
+                (grown(&keys, &k)?, grown(&values, &v)?)
+            }
+            Some(both) => both,
+        };
+        keys.try_index_mut((.., .., from..to, ..), &k)?;
+        values.try_index_mut((.., .., from..to, ..), &v)?;
+        let all = (keys.index((.., .., ..to, ..)), values.index((.., .., ..to, ..)));
+        self.both = Some((keys, values));
+        self.len = to;
+        Ok(all)
+    }
+}
+
 /// Qwen attention with GQA and Q/K RMSNorm.
 #[derive(Debug, ModuleParameters)]
 pub struct QwenAttention {
@@ -141,7 +185,7 @@ impl QwenAttention {
     pub fn forward_with_cache(
         &mut self,
         x: &Array,
-        cache: &mut Option<KVCache>,
+        cache: &mut Cache,
         mask: Option<&Array>,
     ) -> std::result::Result<Array, mlx_rs::error::Exception> {
         let shape = x.shape();
@@ -162,21 +206,10 @@ impl QwenAttention {
         let k = k.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
 
-        let (q, k, v) = if let Some(cache) = cache.as_mut() {
-            let offset = cache.offset();
-            let q = self.rope.forward(
-                nn::RopeInputBuilder::new(&q).offset(offset).build()?,
-            )?;
-            let k = self.rope.forward(
-                nn::RopeInputBuilder::new(&k).offset(offset).build()?,
-            )?;
-            let (k, v) = cache.update_and_fetch(k, v)?;
-            (q, k, v)
-        } else {
-            let q = self.rope.forward(nn::RopeInput::new(&q))?;
-            let k = self.rope.forward(nn::RopeInput::new(&k))?;
-            (q, k, v)
-        };
+        let offset = cache.len();
+        let q = self.rope.forward(nn::RopeInputBuilder::new(&q).offset(offset).build()?)?;
+        let k = self.rope.forward(nn::RopeInputBuilder::new(&k).offset(offset).build()?)?;
+        let (k, v) = cache.add(k, v)?;
 
         let attn_out = match mask {
             Some(m) => mlx_rs::fast::scaled_dot_product_attention(
@@ -272,7 +305,7 @@ impl QwenBlock {
     pub fn forward_with_cache(
         &mut self,
         x: &Array,
-        cache: &mut Option<KVCache>,
+        cache: &mut Cache,
         mask: Option<&Array>,
     ) -> std::result::Result<Array, mlx_rs::error::Exception> {
         let residual = x.clone();
@@ -324,7 +357,7 @@ impl QwenModel {
     pub fn forward_embeddings(
         &mut self,
         embeddings: &Array,
-        cache: &mut Vec<Option<KVCache>>,
+        cache: &mut Vec<Cache>,
     ) -> std::result::Result<Array, mlx_rs::error::Exception> {
         self.forward_embeddings_masked(embeddings, cache, None)
     }
@@ -340,11 +373,11 @@ impl QwenModel {
     pub fn forward_embeddings_masked(
         &mut self,
         embeddings: &Array,
-        cache: &mut Vec<Option<KVCache>>,
+        cache: &mut Vec<Cache>,
         mask: Option<&Array>,
     ) -> std::result::Result<Array, mlx_rs::error::Exception> {
         if cache.len() != self.layers.len() {
-            cache.resize_with(self.layers.len(), || Some(KVCache::new()));
+            cache.resize_with(self.layers.len(), Cache::default);
         }
 
         let mut h = embeddings.clone();

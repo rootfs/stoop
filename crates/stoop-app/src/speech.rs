@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::Deserialize;
-use stoop_core::model::{ModelError, ModelResult, Pcm, TextToSpeech, Transcribe, Voice};
+use stoop_core::model::{ModelError, ModelResult, Pcm, TextToSpeech, Transcribe, Voice, Words};
 use stoop_models::discovery::{Kind, ask};
 use stoop_models::{Endpoint, OpenAiStt, OpenAiTts};
 use tokio_util::sync::CancellationToken;
@@ -45,13 +45,15 @@ type Mouth = Arc<dyn TextToSpeech>;
 /// One engine, once it is there, and since when it is out of order.
 struct Slot<T: ?Sized> {
     name: &'static str,
+    /// What it gets may leave this Mac.
+    elsewhere: bool,
     engine: OnceLock<Arc<T>>,
     failed: RwLock<Option<Instant>>,
 }
 
 impl<T: ?Sized> Slot<T> {
-    fn new(name: &'static str) -> Self {
-        Self { name, engine: OnceLock::new(), failed: RwLock::default() }
+    fn new(name: &'static str, elsewhere: bool) -> Self {
+        Self { name, elsewhere, engine: OnceLock::new(), failed: RwLock::default() }
     }
 
     fn fail(&self, e: &ModelError) {
@@ -78,30 +80,57 @@ fn none() -> ModelError {
 
 /// Hears with the first engine that can.
 #[derive(Clone)]
-pub struct Hearing(Vec<Arc<Slot<dyn Transcribe>>>);
+pub struct Hearing {
+    engines: Vec<Arc<Slot<dyn Transcribe>>>,
+    /// Names that may come up, such as those on the screen.
+    names: Arc<RwLock<String>>,
+}
 
 /// Speaks with the first engine that can.
 #[derive(Clone)]
-pub struct Speaking(Vec<Arc<Slot<dyn TextToSpeech>>>);
+pub struct Speaking {
+    engines: Vec<Arc<Slot<dyn TextToSpeech>>>,
+    /// How the user wants it to sound, if they said so.
+    manner: Arc<RwLock<String>>,
+}
 
 impl std::fmt::Debug for Hearing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.0.iter().map(|s| s.name)).finish()
+        f.debug_list().entries(self.engines.iter().map(|s| s.name)).finish()
     }
 }
 
 impl std::fmt::Debug for Speaking {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.0.iter().map(|s| s.name)).finish()
+        f.debug_list().entries(self.engines.iter().map(|s| s.name)).finish()
+    }
+}
+
+impl Hearing {
+    fn new(engines: Vec<Arc<Slot<dyn Transcribe>>>) -> Self {
+        Self { engines, names: Arc::default() }
+    }
+
+    /// Names that the user may well say next. They stay on this Mac: a server
+    /// is not told what is on the screen.
+    pub fn expect(&self, names: String) {
+        *self.names.write().unwrap_or_else(PoisonError::into_inner) = names;
     }
 }
 
 #[async_trait]
 impl Transcribe for Hearing {
     async fn transcribe(&self, samples: &[f32], before: &str) -> ModelResult<String> {
+        Ok(self.hear(samples, before).await?.text)
+    }
+
+    async fn hear(&self, samples: &[f32], before: &str) -> ModelResult<Words> {
+        let names = self.names.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let with_names = if names.is_empty() { before.to_owned() } else { format!("{names}\n{before}") };
         let mut last = none();
-        for (slot, engine) in in_turn(&self.0) {
-            match engine.transcribe(samples, before).await {
+        for (slot, engine) in in_turn(&self.engines) {
+            let before = if slot.elsewhere { before } else { &with_names };
+            match engine.hear(samples, before).await {
                 Err(ModelError::Cancelled) => return Err(ModelError::Cancelled),
                 Err(e) => {
                     slot.fail(&e);
@@ -112,13 +141,41 @@ impl Transcribe for Hearing {
         }
         Err(last)
     }
+
+    fn rest(&self) {
+        self.engines.iter().filter_map(|s| s.engine.get()).for_each(|e| e.rest());
+    }
+
+    fn wake(&self) {
+        self.engines.iter().filter_map(|s| s.engine.get()).for_each(|e| e.wake());
+    }
+}
+
+impl Speaking {
+    fn new(engines: Vec<Arc<Slot<dyn TextToSpeech>>>) -> Self {
+        Self { engines, manner: Arc::default() }
+    }
+
+    /// Speaks like this from now on; empty for as it is set up.
+    pub fn sound(&self, manner: String) {
+        *self.manner.write().unwrap_or_else(PoisonError::into_inner) = manner;
+    }
+
+    /// The whole of how a sentence is to be said.
+    fn style(&self, voice: &Voice) -> String {
+        let manner = self.manner.read().unwrap_or_else(PoisonError::into_inner);
+        let style = if manner.is_empty() { &voice.style } else { &*manner };
+        // Next to how it always speaks, so that it stays the same person.
+        if voice.tone.is_empty() { style.clone() } else { format!("{style} This time {}.", voice.tone).trim_start().to_owned() }
+    }
 }
 
 #[async_trait]
 impl TextToSpeech for Speaking {
     async fn speak(&self, text: &str, voice: &Voice, cancel: CancellationToken) -> ModelResult<BoxStream<'static, ModelResult<Pcm>>> {
+        let voice = &Voice { style: self.style(voice), ..voice.clone() };
         let mut last = none();
-        for (slot, engine) in in_turn(&self.0) {
+        for (slot, engine) in in_turn(&self.engines) {
             // Each try can be stopped alone: one that is slow must not go on
             // beside the next.
             let this = cancel.child_token();
@@ -153,6 +210,30 @@ impl TextToSpeech for Speaking {
         }
         Err(last)
     }
+}
+
+/// Below this the engine is more often wrong than right about a name. In
+/// German, French, Spanish, Italian and Russian read aloud a third of all words
+/// below it were wrong, and of names nearly two thirds; it sees less than one in
+/// a hundred words of plain English.
+const SURE: f32 = 0.6;
+
+/// The words that matter most when they are wrong, and which nothing around
+/// them puts right: names and numbers.
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+fn doubtful<'a>(words: impl Iterator<Item = (&'a str, f32)>) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut begins = true;
+    for (word, sure) in words {
+        let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+        // A capital at the start of a sentence says nothing.
+        let name = !begins && bare.chars().next().is_some_and(char::is_uppercase) && bare.chars().count() > 1;
+        if sure < SURE && (name || bare.chars().any(char::is_numeric)) {
+            all.push(bare.to_owned());
+        }
+        begins = word.ends_with(['.', '!', '?', '。', '！', '？']);
+    }
+    all
 }
 
 /// Everything to hear and speak with.
@@ -250,8 +331,8 @@ impl Speech {
             EngineKind::Server => "the voice server",
             EngineKind::Mac => "macOS",
         };
-        let hearing: Vec<_> = order.iter().map(|k| Arc::new(Slot::<dyn Transcribe>::new(name(k)))).collect();
-        let speaking: Vec<_> = order.iter().map(|k| Arc::new(Slot::<dyn TextToSpeech>::new(name(k)))).collect();
+        let hearing: Vec<_> = order.iter().map(|k| Arc::new(Slot::<dyn Transcribe>::new(name(k), *k == EngineKind::Server))).collect();
+        let speaking: Vec<_> = order.iter().map(|k| Arc::new(Slot::<dyn TextToSpeech>::new(name(k), *k == EngineKind::Server))).collect();
         let at = |k: EngineKind| order.iter().position(|o| *o == k);
         let put = |i: usize, (ears, mouth): (Ears, Mouth)| {
             let _ = hearing[i].engine.set(ears);
@@ -302,7 +383,7 @@ impl Speech {
         if let Some((first, _)) = in_turn(&speaking).first() {
             tracing::info!(engine = first.name, "speech");
         }
-        Ok(Self { hearing: Hearing(hearing), speaking: Speaking(speaking) })
+        Ok(Self { hearing: Hearing::new(hearing), speaking: Speaking::new(speaking) })
     }
 }
 
@@ -325,7 +406,7 @@ mod own {
     use async_trait::async_trait;
     use futures::StreamExt;
     use futures::stream::BoxStream;
-    use stoop_core::model::{ModelError, ModelResult, Pcm, TextToSpeech, Transcribe, Voice};
+    use stoop_core::model::{ModelError, ModelResult, Pcm, TextToSpeech, Transcribe, Voice, Words};
     use stoop_guard::fetch::{ModelFile, ModelSpec, fetch};
     use stoop_voice::{Manner, SPEAKING_RATE};
     use tokio_util::sync::CancellationToken;
@@ -405,14 +486,27 @@ mod own {
     #[async_trait]
     impl Transcribe for Own {
         async fn transcribe(&self, samples: &[f32], before: &str) -> ModelResult<String> {
-            Ok(self.0.hear(samples, before).await.map_err(error)?.text)
+            Ok(self.hear(samples, before).await?.text)
+        }
+
+        async fn hear(&self, samples: &[f32], before: &str) -> ModelResult<Words> {
+            let heard = self.0.hear(samples, before).await.map_err(error)?;
+            Ok(Words { doubtful: super::doubtful(heard.words.iter().map(|w| (w.text.as_str(), w.sure))), text: heard.text })
+        }
+
+        fn rest(&self) {
+            self.0.rest();
+        }
+
+        fn wake(&self) {
+            self.0.wake();
         }
     }
 
     #[async_trait]
     impl TextToSpeech for Own {
         async fn speak(&self, text: &str, voice: &Voice, cancel: CancellationToken) -> ModelResult<BoxStream<'static, ModelResult<Pcm>>> {
-            let manner = Manner { voice: voice.voice.clone().unwrap_or_default(), style: voice.style.clone(), ..Manner::default() };
+            let manner = Manner { voice: voice.voice.clone().unwrap_or_default(), style: voice.style.clone(), goes_on: true, ..Manner::default() };
             let sound = self.0.say(text, &manner).map(|p| match p {
                 Ok(samples) => Ok(Pcm { sample_rate: SPEAKING_RATE, samples }),
                 Err(e) => Err(error(e)),
@@ -564,13 +658,13 @@ mod tests {
     }
 
     fn slot<T: ?Sized>(engine: Arc<T>) -> Arc<Slot<T>> {
-        let s = Slot::new("fake");
+        let s = Slot::new("fake", false);
         let _ = s.engine.set(engine);
         Arc::new(s)
     }
 
     fn voice() -> Voice {
-        Voice { model: String::new(), voice: None, language: String::new(), expressive_tags: false, style: String::new() }
+        Voice { model: String::new(), voice: None, language: String::new(), expressive_tags: false, style: String::new(), tone: String::new() }
     }
 
     async fn sound(s: &Speaking) -> Vec<Option<u32>> {
@@ -581,7 +675,7 @@ mod tests {
     #[tokio::test]
     async fn the_next_engine_takes_over_and_the_broken_one_rests() {
         let (bad, good) = (fake("a", Some("at once")), fake("bb", None));
-        let hearing = Hearing(vec![slot::<dyn Transcribe>(bad.clone()), slot::<dyn Transcribe>(good.clone())]);
+        let hearing = Hearing::new(vec![slot::<dyn Transcribe>(bad.clone()), slot::<dyn Transcribe>(good.clone())]);
         for _ in 0..3 {
             assert_eq!(hearing.transcribe(&[], "").await.unwrap(), "bb");
         }
@@ -590,8 +684,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_engine_that_is_ready_later_takes_its_place() {
-        let first = Arc::new(Slot::<dyn Transcribe>::new("fake"));
-        let hearing = Hearing(vec![first.clone(), slot::<dyn Transcribe>(fake("last", None))]);
+        let first = Arc::new(Slot::<dyn Transcribe>::new("fake", false));
+        let hearing = Hearing::new(vec![first.clone(), slot::<dyn Transcribe>(fake("last", None))]);
         assert_eq!(hearing.transcribe(&[], "").await.unwrap(), "last");
         let _ = first.engine.set(fake("best", None));
         assert_eq!(hearing.transcribe(&[], "").await.unwrap(), "best");
@@ -600,21 +694,58 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_sentence_is_spoken_by_another_only_if_none_of_it_was_heard() {
         for trouble in ["at once", "silent"] {
-            let s = Speaking(vec![slot::<dyn TextToSpeech>(fake("a", Some(trouble))), slot::<dyn TextToSpeech>(fake("bb", None))]);
+            let s = Speaking::new(vec![slot::<dyn TextToSpeech>(fake("a", Some(trouble))), slot::<dyn TextToSpeech>(fake("bb", None))]);
             assert_eq!(sound(&s).await, [Some(2)], "{trouble}");
         }
-        let s = Speaking(vec![slot::<dyn TextToSpeech>(fake("a", Some("midway"))), slot::<dyn TextToSpeech>(fake("bb", None))]);
+        let s = Speaking::new(vec![slot::<dyn TextToSpeech>(fake("a", Some("midway"))), slot::<dyn TextToSpeech>(fake("bb", None))]);
         assert_eq!(sound(&s).await, [Some(1), None]);
         assert_eq!(sound(&s).await, [Some(2)], "the one that broke should rest");
+    }
+
+    #[test]
+    fn only_names_and_numbers_are_doubtful() {
+        let words = [("Tell", 0.3), ("Dena", 0.5), ("that", 0.2), ("Qwen", 0.9), ("costs", 0.9), ("40", 0.4), ("dollars.", 0.1), ("Yes,", 0.1), ("I", 0.1), ("do.", 0.9)];
+        assert_eq!(doubtful(words.into_iter()), ["Dena", "40"]);
+    }
+
+    #[test]
+    fn a_tone_is_added_to_how_it_always_speaks() {
+        let s = Speaking::new(Vec::new());
+        let plain = Voice { style: "Calm.".into(), ..voice() };
+        let gentle = Voice { tone: "gently".into(), ..plain.clone() };
+        assert_eq!([s.style(&plain), s.style(&gentle)], ["Calm.", "Calm. This time gently."]);
+        s.sound("Slow and low.".into());
+        assert_eq!([s.style(&plain), s.style(&gentle)], ["Slow and low.", "Slow and low. This time gently."]);
+    }
+
+    /// Says what it was given to go by.
+    struct Echo;
+
+    #[async_trait]
+    impl Transcribe for Echo {
+        async fn transcribe(&self, _: &[f32], before: &str) -> ModelResult<String> {
+            Ok(before.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_is_not_told_the_names_on_the_screen() {
+        for elsewhere in [false, true] {
+            let s = Slot::<dyn Transcribe>::new("fake", elsewhere);
+            let _ = s.engine.set(Arc::new(Echo));
+            let hearing = Hearing::new(vec![Arc::new(s)]);
+            hearing.expect("Siobhan".into());
+            assert_eq!(hearing.transcribe(&[], "Hi.").await.unwrap().contains("Siobhan"), !elsewhere);
+        }
     }
 
     #[tokio::test]
     async fn if_all_fail_it_says_so_and_tries_them_again() {
         let bad = fake("a", Some("at once"));
-        let hearing = Hearing(vec![slot::<dyn Transcribe>(bad.clone())]);
+        let hearing = Hearing::new(vec![slot::<dyn Transcribe>(bad.clone())]);
         assert!(hearing.transcribe(&[], "").await.is_err());
         assert!(hearing.transcribe(&[], "").await.is_err());
         assert_eq!(bad.asked.load(Ordering::Relaxed), 2);
-        assert!(Hearing(Vec::new()).transcribe(&[], "").await.is_err());
+        assert!(Hearing::new(Vec::new()).transcribe(&[], "").await.is_err());
     }
 }

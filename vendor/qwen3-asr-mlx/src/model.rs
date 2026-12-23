@@ -5,13 +5,14 @@
 use crate::audio::{AudioConfig, MelFrontend};
 use crate::encoder::{AudioEncoder, AudioEncoderConfig};
 use crate::error::{Error, Result};
+use crate::guess::Token;
 use crate::qwen::{convert_rope_scaling, QwenAttention, QwenBlock, QwenConfig, QwenMLP, QwenModel};
 
-use mlx_rs_core::{initialize_rope, KVCache};
+use mlx_rs_core::initialize_rope;
 use mlx_rs::macros::ModuleParameters;
 use mlx_rs::module::{ModuleParameters as ModuleParametersTrait, Param};
 use mlx_rs::nn;
-use mlx_rs::ops::indexing::{argmax_axis, IndexOp};
+use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::quantization::MaybeQuantized;
 use mlx_rs::transforms::eval;
 use mlx_rs::Array;
@@ -129,11 +130,23 @@ impl Qwen3ASRConfig {
 }
 
 /// What was heard.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Heard {
     /// Such as `English`; `None` if there was no speech.
     pub language: Option<String>,
     pub text: String,
+    /// The words of `text`, in order. In Chinese and the like, each character.
+    pub words: Vec<Word>,
+    /// All that was written, to be the guess for what follows.
+    pub tokens: Vec<i32>,
+}
+
+/// One word, as it stands in the text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    pub text: String,
+    /// How sure the model was of the part of it that it was least sure of.
+    pub sure: f32,
 }
 
 /// Qwen3-ASR model.
@@ -559,33 +572,63 @@ impl Qwen3ASR {
 
     /// Hears 16 kHz speech. `context` is what was said before, or names that
     /// may come up; `language`, such as `English`, is told from the sound if
-    /// not given.
-    pub fn hear(&mut self, samples: &[f32], context: &str, language: Option<&str>) -> Result<Heard> {
+    /// not given. `guess` is what was written when less of it had been said:
+    /// it saves time and changes next to nothing.
+    pub fn hear(&mut self, samples: &[f32], context: &str, language: Option<&str>, guess: &[i32]) -> Result<Heard> {
         let mel = self.mel_frontend.compute_mel_spectrogram(samples)?;
         let audio_features = self.audio_tower.forward_encoder(&mel)?;
         let input_ids = self.build_prompt(audio_features.shape()[0], context, language)?;
         let inputs_embeds = self.build_inputs_embeds(&input_ids, &audio_features)?;
         // Nobody says more than this in the time.
         let most = 64 + samples.len() / 16_000 * 25;
-        let tokens = self.generate(&inputs_embeds, most)?;
+        let ends = self.eos_token_ids.clone();
+        let tokens = crate::guess::write(&mut self.model, &mut Vec::new(), &inputs_embeds, guess, &ends, most)?;
         self.read(&tokens, language)
     }
 
     /// The model answers `language English<asr_text>` and the words, unless it
     /// was given the language.
-    fn read(&self, tokens: &[i32], language: Option<&str>) -> Result<Heard> {
+    fn read(&self, tokens: &[Token], language: Option<&str>) -> Result<Heard> {
         let tokenizer = self.tokenizer()?;
-        let words = |t: &[i32]| {
+        let ids: Vec<i32> = tokens.iter().map(|t| t.id).collect();
+        let text = |t: &[i32]| {
             let ids: Vec<u32> = t.iter().map(|&t| t as u32).collect();
-            tokenizer.decode(&ids, true).map(|t| t.trim().to_owned()).map_err(|e| Error::Tokenizer(e.to_string()))
+            tokenizer.decode(&ids, true).map_err(|e| Error::Tokenizer(e.to_string()))
         };
         let mark = tokenizer.token_to_id("<asr_text>").map(|id| id as i32);
-        let Some(at) = tokens.iter().position(|t| Some(*t) == mark) else {
-            return Ok(Heard { language: language.map(str::to_owned), text: words(tokens)? });
-        };
-        let told = words(&tokens[..at])?;
+        let at = ids.iter().position(|t| Some(*t) == mark);
+        let told = text(&ids[..at.unwrap_or(0)])?;
         let told = told.strip_prefix("language").unwrap_or(&told).trim();
-        Ok(Heard { language: (!told.is_empty() && told != "None").then(|| told.to_owned()), text: words(&tokens[at + 1..])? })
+        let language = if at.is_some() { (!told.is_empty() && told != "None").then(|| told.to_owned()) } else { language.map(str::to_owned) };
+        let from = at.map_or(0, |at| at + 1);
+
+        // A word may be of several tokens, and a character too.
+        let mut words: Vec<Word> = Vec::new();
+        let mut whole = true;
+        let mut begun = Vec::new();
+        for t in &tokens[from..] {
+            begun.push(t.id);
+            let piece = text(&begun)?;
+            let was_whole = std::mem::replace(&mut whole, !piece.ends_with('\u{fffd}'));
+            if !whole {
+                continue;
+            }
+            begun.clear();
+            let stands_alone = piece.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'));
+            let sign = piece.trim().chars().all(|c| !c.is_alphanumeric());
+            match words.last_mut() {
+                Some(w) if sign || (was_whole && !piece.starts_with(char::is_whitespace) && !stands_alone) => {
+                    w.text.push_str(&piece);
+                    // How a sentence is parted says nothing of its words.
+                    if !sign && t.sure < w.sure {
+                        w.sure = t.sure;
+                    }
+                }
+                _ if piece.trim().is_empty() => {}
+                _ => words.push(Word { text: piece.trim_start().to_owned(), sure: if sign { 1.0 } else { t.sure } }),
+            }
+        }
+        Ok(Heard { language, text: text(&ids[from..])?.trim().to_owned(), words, tokens: ids })
     }
 
     fn tokenizer(&self) -> Result<&tokenizers::Tokenizer> {
@@ -654,65 +697,5 @@ impl Qwen3ASR {
         } else {
             Ok(embeddings)
         }
-    }
-
-    /// Autoregressive text generation.
-    fn generate(
-        &mut self,
-        inputs_embeds: &Array,
-        max_tokens: usize,
-    ) -> Result<Vec<i32>> {
-        let mut cache: Vec<Option<KVCache>> = Vec::new();
-        let mut tokens: Vec<i32> = Vec::new();
-        let eos_tokens = &self.eos_token_ids;
-
-        // First forward pass with full prompt
-        let hidden_states = self.model.forward_embeddings(inputs_embeds, &mut cache)?;
-
-        // Get logits from last position using tied weights
-        let last_hidden = hidden_states.index((.., -1, ..));
-        let last_hidden = last_hidden.reshape(&[1, 1, self.config.text_config.hidden_size])?;
-        let logits = self.model.compute_logits(&last_hidden)?;
-
-        let last_logits = logits.index((.., -1, ..));
-        let token = argmax_axis(&last_logits, -1, false)?;
-        eval([&token])?;
-        let mut token_id = token.item::<i32>();
-
-        let mut recent_tokens: std::collections::VecDeque<i32> = std::collections::VecDeque::with_capacity(11);
-
-        for _ in 0..max_tokens {
-            if eos_tokens.contains(&token_id) {
-                break;
-            }
-
-            // Repetition detection
-            recent_tokens.push_back(token_id);
-            if recent_tokens.len() > 10 {
-                recent_tokens.pop_front();
-            }
-            if recent_tokens.len() >= 10 && recent_tokens.iter().all(|&t| t == token_id) {
-                break;
-            }
-
-            tokens.push(token_id);
-
-            // Get embedding for next token
-            let token_array = Array::from_slice(&[token_id], &[1, 1]);
-            let h = self.model.get_token_embeddings(&token_array)?;
-
-            // Forward through decoder
-            let hidden_states = self.model.forward_embeddings(&h, &mut cache)?;
-            let last_hidden = hidden_states.index((.., -1, ..));
-            let last_hidden = last_hidden.reshape(&[1, 1, self.config.text_config.hidden_size])?;
-            let logits = self.model.compute_logits(&last_hidden)?;
-
-            let last_logits = logits.index((.., -1, ..));
-            let token = argmax_axis(&last_logits, -1, false)?;
-            eval([&token])?;
-            token_id = token.item::<i32>();
-        }
-
-        Ok(tokens)
     }
 }

@@ -25,7 +25,7 @@ use crate::tap::Speaker;
 
 /// The persona's voice: Qwen3-TTS "aiden" (the assistant speaks as "ryan").
 pub fn persona_voice() -> Voice {
-    Voice { model: String::new(), voice: Some("aiden".into()), language: "en".into(), expressive_tags: false, style: String::new() }
+    Voice { model: String::new(), voice: Some("aiden".into()), language: "en".into(), expressive_tags: false, style: String::new(), tone: String::new() }
 }
 
 #[derive(Debug, Clone)]

@@ -438,12 +438,15 @@ impl Talker {
     }
 
     /// Style, role, language and speaker, then all of the text, then the start
-    /// of speech.
+    /// of speech and the frames of it that are there already. Of several
+    /// `speakers` it is the mean.
     pub fn build_whole_text_embedding(
         &mut self,
         instruct_tokens: &[u32],
         text_tokens: &[u32],
         codec_prefix: &[u32],
+        speakers: &[u32],
+        said: &[[i32; 16]],
         tts_config: &crate::config::Qwen3TtsConfig,
     ) -> Result<Array> {
         let c = &tts_config.talker_config;
@@ -460,9 +463,28 @@ impl Talker {
         sounds.push(c.codec_bos_id as i32);
 
         let words = self.build_projected_text_embeddings(&words)?;
-        let sounds = self.codec_embedding.forward(&Array::from_slice(&sounds, &[1, sounds.len() as i32]))?;
+        let mut sounds = self.codec_embedding.forward(&Array::from_slice(&sounds, &[1, sounds.len() as i32]))?;
+        if speakers.len() > 1 {
+            let ids: Vec<i32> = speakers.iter().map(|&t| t as i32).collect();
+            let all = self.codec_embedding.forward(&Array::from_slice(&ids, &[1, ids.len() as i32]))?;
+            let at = codec_prefix.len() as i32 - 1;
+            let mean = all.as_dtype(mlx_rs::Dtype::Float32)?.mean_axis(1, true)?.as_dtype(sounds.dtype())?;
+            sounds = mlx_rs::ops::concatenate_axis(&[&sounds.index((.., ..at, ..)), &mean, &sounds.index((.., at + 1.., ..))], 1)?;
+        }
         let spoken = words.index((.., plain.., ..)).add(sounds)?;
-        let all = mlx_rs::ops::concatenate_axis(&[&words.index((.., ..plain, ..)), &spoken], 1)?;
+        let mut parts = vec![words.index((.., ..plain, ..)), spoken];
+        if !said.is_empty() {
+            let n = said.len() as i32;
+            let codes = Array::from_slice(&said.concat(), &[n, 16]);
+            let first = self.codec_embedding.forward(&codes.index((.., 0)).reshape(&[1, n])?)?;
+            let vocab = self.code_predictor.codec_vocab_size;
+            let rows = codes.index((.., 1..)).add(&Array::arange::<_, i32>(None, 15, None)?.multiply(&mlx_rs::array!(vocab))?)?;
+            let rest = self.code_predictor.stacked_codec_weights.index(&rows.reshape(&[-1])?).reshape(&[1, n, 15, -1])?;
+            let pad = parts[0].dtype();
+            let silent = self.build_projected_text_embeddings(&[tts_config.tts_pad_token_id])?;
+            parts.push(first.add(mlx_rs::ops::sum_axis(&rest, 2, None)?)?.add(silent)?.as_dtype(pad)?);
+        }
+        let all = mlx_rs::ops::concatenate_axis(&parts, 1)?;
         Ok(all.as_dtype(mlx_rs::Dtype::Float32)?)
     }
 

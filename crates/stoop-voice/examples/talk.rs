@@ -34,7 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write("speech.wav", wav)?;
 
     // Two of three samples: from 24 to 16 kHz, well enough for this.
-    let lower: Vec<f32> = sound.chunks_exact(3).flat_map(|c| [c[0], (c[1] + c[2]) / 2.0]).collect();
+    let lower: Vec<f32> = sound.as_chunks::<3>().0.iter().flat_map(|c| [c[0], f32::midpoint(c[1], c[2])]).collect();
     let heard = engine.hear(&lower, "").await?;
     println!("speech.wav says, in {}: {}", heard.language.unwrap_or_default(), heard.text);
     Ok(())

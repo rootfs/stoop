@@ -311,7 +311,7 @@ mod tests {
     fn cloned_voices_send_their_clip_from_memory() {
         let e = Endpoint::new("http://127.0.0.1:8000/v1", false).unwrap();
         let t = OpenAiTts::new(e).with_clip("me", ReferenceClip { wav: Arc::from(vec![1u8]), transcript: Some("hi".into()) });
-        let v = Voice { model: "m".into(), voice: Some("me".into()), language: "en".into(), expressive_tags: true, style: String::new() };
+        let v = Voice { model: "m".into(), voice: Some("me".into()), language: "en".into(), expressive_tags: true, style: String::new(), tone: String::new() };
         let b = t.body("Hello", &v, true);
         assert_eq!((b["ref_audio"].as_str(), b["voice"].as_str(), b["stream"].as_bool()), (Some("AQ=="), None, Some(true)));
         let named = Voice { voice: Some("Chelsie".into()), ..v };
