@@ -1,0 +1,43 @@
+[package]
+name = "stoop-macos"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "macOS platform plugin: implements the stoop-platform traits."
+
+[dependencies]
+async-trait = "0.1.92"
+futures = "0.3.34"
+stoop-platform = { version = "0.1.0", path = "../stoop-platform" }
+
+[target.'cfg(target_os = "macos")'.dependencies.stoop-apple]
+path = "../stoop-apple"
+
+[target.'cfg(target_os = "macos")'.dependencies.stoop-cpal]
+path = "../stoop-cpal"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+coreaudio-rs = "0.14.2"
+libc = "0.2.192"
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+objc2-application-services = "0.3.2"
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AUComponent", "AudioUnitProperties"] }
+objc2-av-foundation = "0.3.2"
+objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "AudioHardware", "HostTime"] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "CoreAudioBaseTypes"] }
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-screen-capture-kit = "0.3.2"
+png = "0.18.1"
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+cpal = "0.18.2"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time"] }

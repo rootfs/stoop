@@ -1,0 +1,535 @@
+//! The assistant: what the user says goes to the brain, what the brain says
+//! is spoken, and each hears about the other in time.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
+
+use agent_client_protocol::v1::schema::StopReason as TurnEnd;
+use anyhow::Result;
+use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
+use stoop_app::stack::Stack;
+use stoop_app::talk::{Brain, Job, Request};
+use stoop_core::agent::{Agent, AgentConfig, AgentEvent, AgentUi, CountdownEnd, Outcome, StopReason};
+use stoop_core::model::NoModel;
+use stoop_core::safety::{AuditSink, Checks};
+use stoop_platform::{Approval, Platform};
+use stoop_speech::SentenceSplitter;
+
+use crate::boundary::Boundary;
+use crate::brain::{Approve, Copilot, Event, Setup};
+use crate::config::Config;
+use crate::doing::{Watch, aloud, still};
+use crate::judge::Judge;
+use crate::hands::{NAME, Served, Server};
+
+/// How long a cancelled turn may take to end.
+const WIND_DOWN: Duration = Duration::from_secs(3);
+/// How long a new request waits for a reply nobody listens to any more.
+/// Cancelling makes the CLI's next request a second or two slower, so up to
+/// that long it is quicker to wait. It is mostly written by the time the user
+/// has finished talking over it.
+const RUN_OUT: Duration = Duration::from_millis(1200);
+/// Sent before the user says anything, and heard by no one.
+const WARM_UP: &str = "(The user has not said anything yet. Answer only: ready)";
+/// The longest the user is kept waiting for that.
+const WARMING: Duration = Duration::from_secs(8);
+/// Work that has gone on for this long without a word is mentioned.
+const QUIET: Duration = Duration::from_secs(15);
+/// Seconds before a tool of another MCP server runs, for the user to stop it.
+const OTHER_TOOLS: u32 = 3;
+
+/// The UI of whichever request is running, and where it asks for approval.
+type Now = (Arc<dyn AgentUi>, Arc<dyn Platform>);
+struct CurrentUi(RwLock<Option<Now>>);
+
+impl CurrentUi {
+    fn get(&self) -> Option<Arc<dyn AgentUi>> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).as_ref().map(|(ui, _)| ui.clone())
+    }
+    fn set(&self, ui: Arc<dyn AgentUi>, platform: Arc<dyn Platform>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some((ui, platform));
+    }
+    /// Touch ID or the password. Without anyone to ask, no.
+    async fn in_person(&self, what: &str) -> bool {
+        let platform = self.0.read().unwrap_or_else(PoisonError::into_inner).as_ref().map(|(_, p)| p.clone());
+        match platform {
+            Some(p) => matches!(p.presence().confirm(what).await, Ok(Approval::Approved)),
+            None => false,
+        }
+    }
+}
+
+#[async_trait]
+impl AgentUi for CurrentUi {
+    async fn say(&self, text: &str) {
+        if let Some(ui) = self.get() {
+            ui.say(text).await;
+        }
+    }
+    async fn countdown(&self, summary: &str, seconds: u32, cancel: CancellationToken) -> CountdownEnd {
+        match self.get() {
+            Some(ui) => ui.countdown(summary, seconds, cancel).await,
+            None => CountdownEnd::Stopped,
+        }
+    }
+    fn event(&self, e: AgentEvent) {
+        if let Some(ui) = self.get() {
+            ui.event(e);
+        }
+    }
+}
+
+/// `text` without marks for bold, italics, code and links, which are not
+/// words.
+fn unmarked(text: &str) -> String {
+    let mut c: Vec<char> = text.chars().collect();
+    // [words](address)
+    while let Some(mid) = c.windows(2).position(|w| w == [']', '(']) {
+        let (Some(from), Some(to)) = (c[..mid].iter().rposition(|&x| x == '['), c[mid..].iter().position(|&x| x == ')')) else { break };
+        c.drain(mid..=mid + to);
+        c.remove(from);
+    }
+    let mark = |i: usize| {
+        let near = |j: Option<usize>| j.and_then(|j| c.get(j)).copied().unwrap_or(' ');
+        let (before, after) = (near(i.checked_sub(1)), near(Some(i + 1)));
+        // "3 * 4" and "3*4" are sums.
+        c[i] == '`' || c[i] == '*' && !(before.is_whitespace() && after.is_whitespace() || before.is_numeric() && after.is_numeric())
+    };
+    (0..c.len()).filter(|&i| !mark(i)).map(|i| c[i]).collect()
+}
+
+/// What the user heard of a reply that was cut off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CutOff(String);
+
+/// The start of a reply the CLI dropped from the conversation when it was
+/// cancelled. Without it the model denies having said any of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Lost(String);
+/// Characters of such a reply that are given back.
+const GIVEN_BACK: usize = 400;
+
+struct Parts {
+    brain: Copilot,
+    hands: Server,
+    _served: Served,
+}
+
+pub struct Assistant {
+    stack: Stack,
+    config: Config,
+    boundary: Arc<Boundary>,
+    ui: Arc<CurrentUi>,
+    parts: tokio::sync::OnceCell<Parts>,
+    watch: Arc<Watch>,
+    /// Told to the brain with the next request.
+    cut_off: Mutex<Option<CutOff>>,
+    /// Counts the times the user cut in: what a reply says after that is not
+    /// for them any more.
+    cuts: AtomicU64,
+    /// A reply that was cut off and is still being written.
+    running_out: tokio::sync::Mutex<Option<(Turn, String)>>,
+    lost: Mutex<Option<Lost>>,
+}
+
+type Turn = tokio::task::JoinHandle<Result<TurnEnd>>;
+
+impl std::fmt::Debug for Assistant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Assistant").field("config", &self.config).finish_non_exhaustive()
+    }
+}
+
+/// Said with everything that was heard rather than typed. As a standing
+/// instruction it is forgotten; beside the words, a quick model makes sense of
+/// nearly twice as many misheard ones.
+const HEARD: &str = "Heard by a speech recogniser, which mixes up words that sound alike. If this does not follow from what \
+was said before, say it aloud to yourself and take the similar-sounding words that do.";
+
+/// The next message to the brain.
+fn message(words: &str, spoken: bool, place: Option<&str>, cut_off: Option<CutOff>, lost: Option<Lost>) -> String {
+    let mut notes = Vec::new();
+    if let Some(Lost(reply)) = lost.filter(|l| !l.0.trim().is_empty()) {
+        let start: String = reply.trim().chars().take(GIVEN_BACK).collect();
+        notes.push(format!("Your last reply was stopped and is missing above. You were saying: \"{start}…\""));
+    }
+    if let Some(CutOff(heard)) = cut_off {
+        notes.push(match heard.trim() {
+            "" => "The user cut in before hearing any of your last reply.".to_owned(),
+            h => format!("The user cut in. Of your last reply they heard only: \"{h}\""),
+        });
+    }
+    if let Some(p) = place {
+        notes.push(format!("{}.", p.trim_end_matches('.')));
+    }
+    if spoken {
+        notes.push(HEARD.to_owned());
+    }
+    if notes.is_empty() { words.to_owned() } else { format!("({})\n\n{words}", notes.join(" ")) }
+}
+
+/// What a conversation is made of: the reviewer and the assistant go by the
+/// same boundary.
+pub async fn prepare(config: &Config) -> Result<(Stack, Arc<Boundary>)> {
+    let guards = stoop_app::stack::guards().await?;
+    let boundary = Arc::new(Boundary::new(guards.0.clone(), &config.private));
+    let folder = crate::config::folder()?.join("review");
+    let judge = Arc::new(Judge::new(config.copilot.clone(), folder, boundary.clone()));
+    if config.safety == Checks::Full {
+        let judge = judge.clone();
+        tokio::spawn(async move {
+            if let Err(e) = judge.ready().await {
+                tracing::warn!(error = %format!("{e:#}"), "no reviewer yet");
+            }
+        });
+    }
+    let mut stack = stoop_app::stack::build(config.server_port, config.countdown, guards, judge).await?;
+    stack.platform = stoop_app::scope::limited(stack.platform, &config.apps)?;
+    stack.gate.set_checks(config.safety);
+    Ok((stack, boundary))
+}
+
+impl Assistant {
+    /// `boundary` is the one the stack's reviewer goes by.
+    pub fn new(stack: Stack, config: Config, boundary: Arc<Boundary>) -> Self {
+        Self { stack, config, boundary, ui: Arc::new(CurrentUi(RwLock::default())), parts: tokio::sync::OnceCell::new(), watch: Arc::default(), cut_off: Mutex::default(), cuts: AtomicU64::new(0), running_out: tokio::sync::Mutex::default(), lost: Mutex::default() }
+    }
+
+    /// Has `watch` told what the hands do.
+    #[must_use]
+    pub fn watched(mut self, watch: Arc<Watch>) -> Self {
+        self.watch = watch;
+        self
+    }
+
+    /// Starts the brain and the hands, and has the model read its
+    /// instructions once. The first real answer then comes in a third of the
+    /// time.
+    pub async fn warm_up(&self, platform: Arc<dyn Platform>) -> Result<()> {
+        let parts = self.parts(platform).await?;
+        let start = std::time::Instant::now();
+        let (_unheard, mut turn) = parts.brain.prompt(WARM_UP.to_owned());
+        match tokio::time::timeout(WARMING, &mut turn).await {
+            Ok(r) => {
+                r??;
+            }
+            Err(_) => {
+                parts.brain.cancel();
+                let _ = tokio::time::timeout(WIND_DOWN, turn).await;
+            }
+        }
+        tracing::info!(ms = start.elapsed().as_millis(), "warm");
+        Ok(())
+    }
+
+    /// The conversation's id, once there is one.
+    pub fn session(&self) -> Option<String> {
+        self.parts.get().map(|p| p.brain.session())
+    }
+
+    async fn parts(&self, platform: Arc<dyn Platform>) -> Result<&Parts> {
+        self.parts
+            .get_or_try_init(|| async {
+                let s = &self.stack;
+                let agent = Agent {
+                    platform,
+                    model: Arc::new(NoModel),
+                    gate: s.gate.clone(),
+                    injection: Some(s.injection.clone()),
+                    audit: Some(s.audit.clone() as Arc<dyn AuditSink>),
+                    memory: None,
+                    ui: self.ui.clone(),
+                    config: AgentConfig { dry_run: self.config.dry_run, ..AgentConfig::default() },
+                };
+                let hands = Server::new(agent, self.boundary.clone(), self.watch.clone()).await;
+                let served = hands.serve().await?;
+                let setup = Setup {
+                    command: self.config.copilot.clone(),
+                    model: self.config.model.clone(),
+                    effort: self.config.effort.clone(),
+                    folder: self.config.workspace(NAME)?,
+                    agent: crate::config::AGENT.into(),
+                    hands: served.at.clone(),
+                    resume: self.config.resume.clone(),
+                };
+                let (ui, gate) = (self.ui.clone(), s.gate.clone());
+                let approve: Approve = Arc::new(move |call| {
+                    let (ui, checks) = (ui.clone(), gate.checks());
+                    Box::pin(async move {
+                        let tool = call.what;
+                        match asks(checks, call.grave) {
+                            Asks::Nothing => true,
+                            Asks::Touch => ui.in_person(&format!("run: {tool}")).await,
+                            Asks::Wait => {
+                                ui.countdown(&format!("use {tool}"), OTHER_TOOLS, CancellationToken::new()).await == CountdownEnd::Elapsed
+                            }
+                        }
+                    })
+                });
+                let brain = match Copilot::start(&setup, approve.clone()).await {
+                    // It may have been deleted, or be too old to read.
+                    Err(e) if setup.resume.is_some() => {
+                        tracing::warn!(error = %format!("{e:#}"), "beginning a new conversation");
+                        Copilot::start(&Setup { resume: None, ..setup.clone() }, approve).await?
+                    }
+                    r => r?,
+                };
+                tracing::info!(model = %setup.model, session = %brain.session(), "ready");
+                Ok(Parts { brain, hands, _served: served })
+            })
+            .await
+    }
+
+    /// Stops listening to a turn. Work is cancelled; mere talk is left to
+    /// run out, unheard, since its hands are tied with the request it was for.
+    async fn drop_turn(&self, brain: &Copilot, turn: Turn, said: &str, working: bool) {
+        if working {
+            self.cancel(brain, turn, said).await;
+        } else {
+            *self.running_out.lock().await = Some((turn, said.to_owned()));
+        }
+    }
+
+    async fn cancel(&self, brain: &Copilot, mut turn: Turn, said: &str) {
+        brain.cancel();
+        let _ = tokio::time::timeout(WIND_DOWN, &mut turn).await;
+        *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(Lost(said.to_owned()));
+    }
+
+    /// Makes way for the next prompt.
+    async fn make_way(&self, brain: &Copilot) {
+        if let Some((mut turn, said)) = self.running_out.lock().await.take()
+            && tokio::time::timeout(RUN_OUT, &mut turn).await.is_err()
+        {
+            self.cancel(brain, turn, &said).await;
+        }
+    }
+
+    async fn go(&self, mut job: Job) -> Result<Outcome> {
+        let parts = self.parts(job.platform.clone()).await?;
+        self.ui.set(job.ui.clone(), job.platform.clone());
+        let spoken = matches!(job.request, Request::Spoken(_));
+        let words = match job.request {
+            Request::Text(t) => t,
+            Request::Spoken(s) => tokio::select! {
+                t = s.transcript => t.unwrap_or_default(),
+                () = job.cancel.cancelled() => return Ok(Outcome::Stopped(StopReason::Cancelled)),
+            },
+        };
+        if words.trim().is_empty() {
+            return Ok(Outcome::Replied(String::new()));
+        }
+        let mut ended = parts.hands.begin(&words, job.platform.clone(), job.user_speaking.clone(), job.cancel.clone()).await;
+        let mut next = words;
+        let mut said = String::new();
+        let mut acted = false;
+        let mut spoke = std::time::Instant::now();
+        // What it is sent next is a word of ours, not the user's.
+        let mut ours = false;
+        let mut pressed = false;
+        'turn: loop {
+            self.make_way(&parts.brain).await;
+            let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let cut_off = self.cut_off.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let place = match parts.hands.blind().await {
+                Some(b) => Some(format!("Know before you begin that {b} Use those, and do not try the screen. If only the screen would do, say so.")),
+                None => job.platform.apps().frontmost().ok().map(|a| format!("In front on the Mac: {}", a.name)),
+            };
+            let text = self.boundary.conceal(&message(&next, spoken && !std::mem::take(&mut ours), place.as_deref(), cut_off, lost)).await;
+            let text = text.map_err(|e| anyhow::anyhow!("what you said could not be checked for personal data: {e}"))?;
+            let asked = std::time::Instant::now();
+            let mut first = true;
+            let (mut events, turn) = parts.brain.prompt(text);
+            let mut sentences = SentenceSplitter::new();
+            // Words since the last action: while it talks, more from the
+            // user has to stop it; while it works, it can take more in.
+            let mut talking = false;
+            let mut working = false;
+            let mut cuts = self.cuts.load(Ordering::Relaxed);
+            loop {
+                tokio::select! {
+                    // What it said comes before what it did and how it ended.
+                    biased;
+                    () = job.cancel.cancelled() => {
+                        self.drop_turn(&parts.brain, turn, &said, working).await;
+                        return Ok(Outcome::Stopped(StopReason::Cancelled));
+                    }
+                    Some(o) = ended.recv() => {
+                        self.drop_turn(&parts.brain, turn, &said, true).await;
+                        return Ok(o);
+                    }
+                    Some(s) = job.steer.recv() => {
+                        parts.hands.also(&s.text).await;
+                        let more = self.boundary.conceal(&message(&s.text, spoken, None, None, None)).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                        if !talking && parts.brain.add(&more).await {
+                            cuts = self.cuts.load(Ordering::Relaxed);
+                            continue;
+                        }
+                        self.drop_turn(&parts.brain, turn, &said, working).await;
+                        next = s.text;
+                        continue 'turn;
+                    }
+                    e = events.recv() => match e {
+                        Some(Event::Words(w)) => {
+                            talking = true;
+                            working = false;
+                            if std::mem::take(&mut first) {
+                                tracing::info!(ms = asked.elapsed().as_millis(), "first words");
+                            }
+                            // The user has talked over this.
+                            if self.cuts.load(Ordering::Relaxed) != cuts {
+                                continue;
+                            }
+                            for s in sentences.push(&w) {
+                                spoke = std::time::Instant::now();
+                                self.say(&job.ui, &s, &mut said).await;
+                            }
+                        }
+                        Some(Event::Acting(tool, args)) => {
+                            talking = false;
+                            working = true;
+                            acted = true;
+                            tracing::debug!(%tool, "acting");
+                            if let Some(s) = sentences.finish() {
+                                spoke = std::time::Instant::now();
+                                self.say(&job.ui, &s, &mut said).await;
+                            }
+                            // Told to say what it begins, a quick model often
+                            // just begins, and the user hears nothing for as
+                            // long as the work takes.
+                            let tool = tool.strip_prefix(&format!("{NAME}-")).unwrap_or(&tool);
+                            if said.is_empty()
+                                && spoken
+                                && self.cuts.load(Ordering::Relaxed) == cuts
+                                && let Some(s) = aloud(tool, &args, &next)
+                            {
+                                spoke = std::time::Instant::now();
+                                self.say(&job.ui, &s, &mut said).await;
+                            } else if spoken
+                                && spoke.elapsed() > QUIET
+                                && self.cuts.load(Ordering::Relaxed) == cuts
+                                && let Some(s) = still(&next)
+                            {
+                                spoke = std::time::Instant::now();
+                                job.ui.say(s).await;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+            if let Some(s) = sentences.finish().filter(|_| self.cuts.load(Ordering::Relaxed) == cuts) {
+                self.say(&job.ui, &s, &mut said).await;
+            }
+            tracing::info!(ms = asked.elapsed().as_millis(), "answered");
+            let end = turn.await??;
+            // Reporting that something failed is not the end of it: it is to
+            // find out why, once, unless it has asked the user.
+            let undone = parts.hands.left_undone();
+            if let Some(why) = undone.filter(|_| !pressed && !asks_something(&said) && self.cuts.load(Ordering::Relaxed) == cuts)
+                && !matches!(end, TurnEnd::Cancelled | TurnEnd::Refusal)
+            {
+                tracing::info!(%why, "not leaving it at that");
+                (next, ours, pressed) = (left_at_that(&why), true, true);
+                continue 'turn;
+            }
+            return Ok(match end {
+                TurnEnd::Cancelled => Outcome::Stopped(StopReason::Cancelled),
+                TurnEnd::Refusal => Outcome::Stopped(StopReason::Model("it declined".into())),
+                _ if acted => Outcome::Done(said),
+                _ => Outcome::Replied(said),
+            });
+        }
+    }
+
+    async fn say(&self, ui: &Arc<dyn AgentUi>, sentence: &str, said: &mut String) {
+        // Spoken here, so the real words are back in it.
+        let s = self.boundary.reveal(&unmarked(sentence.trim()));
+        if s.is_empty() {
+            return;
+        }
+        ui.say(&s).await;
+        if !said.is_empty() {
+            said.push(' ');
+        }
+        said.push_str(&s);
+    }
+}
+
+#[async_trait]
+impl Brain for Assistant {
+    fn interrupted(&self, heard: &str) {
+        self.cuts.fetch_add(1, Ordering::Relaxed);
+        *self.cut_off.lock().unwrap_or_else(PoisonError::into_inner) = Some(CutOff(heard.to_owned()));
+    }
+
+    async fn run(&self, job: Job) -> Outcome {
+        self.go(job).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "the request failed");
+            Outcome::Stopped(StopReason::Model(format!("{e:#}")))
+        })
+    }
+}
+
+fn asks_something(said: &str) -> bool {
+    said.trim_end().ends_with(['?', '？'])
+}
+
+fn left_at_that(why: &str) -> String {
+    format!(
+        "(This is from the app, not the user.) What was asked is not done yet: the last step did not work ({why}). Do not leave it \
+at that. Take a picture of the screen, find the cause, and put it right or take another way. If only the user can settle it, \
+tell them what you see and ask one clear question. Do not say again what they have been told."
+    )
+}
+
+/// What another server's tool needs before it runs.
+#[derive(Debug, PartialEq)]
+enum Asks {
+    Nothing,
+    Wait,
+    Touch,
+}
+
+fn asks(checks: Checks, grave: bool) -> Asks {
+    match (checks, grave) {
+        (Checks::Off, _) => Asks::Nothing,
+        (_, true) => Asks::Touch,
+        (_, false) => Asks::Wait,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_the_checks_off_other_servers_tools_ask_nothing_either() {
+        assert_eq!([true, false].map(|grave| asks(Checks::Off, grave)), [Asks::Nothing, Asks::Nothing]);
+        for c in [Checks::Quick, Checks::Full] {
+            assert_eq!([true, false].map(|grave| asks(c, grave)), [Asks::Touch, Asks::Wait]);
+        }
+    }
+
+    #[test]
+    fn marks_are_not_read_out() {
+        assert_eq!(unmarked("From *The Three Princes*, a **bold** `tale`."), "From The Three Princes, a bold tale.");
+        assert_eq!(unmarked("See [the page](https://a.example/x_(y) and [email-1]."), "See the page and [email-1].");
+        assert_eq!(unmarked("3 * 4 and 3*4"), "3 * 4 and 3*4");
+    }
+
+    #[test]
+    fn the_brain_is_told_what_was_heard_of_a_reply_that_was_cut_off() {
+        assert_eq!(message("hello", false, None, None, None), "hello");
+        assert!(message("hello", true, None, None, None).starts_with("(Heard by a speech recogniser"));
+        let m = message("and at sunset?", false, Some("In front on the Mac: Safari"), Some(CutOff("The sky is".into())), None);
+        assert!(m.starts_with("(The user cut in. Of your last reply they heard only: \"The sky is\" In front on the Mac: Safari.)"), "{m}");
+        assert!(m.ends_with("\n\nand at sunset?"));
+        let m = message("go on", false, None, Some(CutOff("Once".into())), Some(Lost("Once upon a time".into())));
+        assert!(m.contains("missing above. You were saying: \"Once upon a time…\"") && m.contains("heard only: \"Once\""), "{m}");
+        assert_eq!(message("hi", false, None, None, Some(Lost(String::new()))), "hi", "nothing was lost");
+        assert!(message("stop", false, None, Some(CutOff(" ".into())), None).contains("before hearing any"));
+    }
+}

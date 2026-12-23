@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+<linearGradient id="sky" x1="0.2" y1="0" x2="0.7" y2="1"><stop offset="0" stop-color="#6a4dff"/><stop offset="0.5" stop-color="#2a62ff"/><stop offset="1" stop-color="#12c2ee"/></linearGradient>
+<radialGradient id="glow" cx="0.95" cy="0" r="0.8"><stop offset="0" stop-color="#ff6fb8" stop-opacity="0.85"/><stop offset="1" stop-color="#ff6fb8" stop-opacity="0"/></radialGradient>
+<linearGradient id="wing" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#dfe9ff"/><stop offset="1" stop-color="#b9c8ff"/></linearGradient>
+<clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+<mask id="gap" maskUnits="userSpaceOnUse" x="-500" y="-500" width="1000" height="1000"><rect x="-500" y="-500" width="1000" height="1000" fill="#fff"/><path d="M -132 -34 C -60 -112 60 -128 180 -112 C 270 -100 350 -84 428 -92 C 350 -20 240 46 110 62 C 0 76 -110 44 -132 -34 Z" fill="#000" stroke="#000" stroke-width="26" stroke-linejoin="round"/><circle cx="-246" cy="-22" r="13" fill="#000"/></mask>
+</defs>
+<g clip-path="url(#tile)">
+<rect x="100" y="100" width="824" height="824" fill="url(#sky)"/>
+<rect x="100" y="100" width="824" height="824" fill="url(#glow)"/>
+<g transform="translate(486 541) rotate(-52) scale(0.95)"><path d="M -346 52 C -352 26 -340 4 -316 -8 C -300 -52 -258 -84 -204 -84 C -160 -84 -124 -76 -84 -72 C 40 -60 190 -22 372 38 L 352 92 C 240 84 170 92 90 108 C -20 130 -130 122 -196 72 C -222 52 -246 40 -274 34 C -296 30 -318 30 -330 36 C -338 40 -342 46 -346 52 Z" fill="#fff" mask="url(#gap)"/><path d="M -132 -34 C -60 -112 60 -128 180 -112 C 270 -100 350 -84 428 -92 C 350 -20 240 46 110 62 C 0 76 -110 44 -132 -34 Z" fill="url(#wing)"/></g>
+</g>
+</svg>

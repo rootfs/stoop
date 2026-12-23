@@ -1,0 +1,512 @@
+//! Eyes and hands for a model whose loop runs somewhere else, such as an
+//! agent that speaks MCP.
+//!
+//! Every action goes the way [`Agent`]'s own do: resolved against the screen
+//! it was planned on, judged by the gate, held or approved where needed, and
+//! never while the user has the mouse. What is different is who asks: here a
+//! call comes in, runs, and its result says what the screen shows after it,
+//! which saves the caller a look.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures::{FutureExt, StreamExt};
+use tokio_util::sync::CancellationToken;
+use stoop_platform::{AppInfo, Element, NoScreen, Platform, PlatformError, UserInputActivity};
+
+use super::observe::SeenScreen;
+use super::tools::{self, ToolSet};
+use super::{Agent, Observation, Outcome, StepResult, TaskState, UNTRUSTED_NOTE, general_tools, is_screen_action, tool_apps};
+use crate::model::{ToolCall, ToolSpec};
+use crate::safety::{Origin, ProvenanceLedger, StepContext};
+
+/// Tools of the loop itself; whoever runs the loop has its own.
+const LOOPS_OWN: [&str; 5] = ["plan", "ask", "done", "recall", "app_action"];
+const SECURE_INPUT: &str = "A password prompt is open, so the screen is not looked at or touched. Tell the user, and wait for them.";
+
+/// How often, and how long apart, a page that has not changed is looked at.
+const PAGE_LOOKS: usize = 4;
+const PAGE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How a call went, as far as can be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Went {
+    #[default]
+    Well,
+    /// It was not let run, or could not be as it was put.
+    NotRun,
+    /// It ran, and nothing came of it that shows.
+    Unseen,
+    Badly,
+}
+
+/// What a call led to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Acted {
+    /// For the model.
+    pub text: String,
+    /// The task must end here, for this reason: the user stopped it or took
+    /// over.
+    pub ended: Option<Outcome>,
+    pub went: Went,
+}
+
+pub struct Hands {
+    agent: Agent,
+    set: ToolSet,
+    specs: Vec<ToolSpec>,
+    native: HashMap<String, String>,
+    takeover: futures::stream::BoxStream<'static, UserInputActivity>,
+    state: TaskState,
+    ledger: ProvenanceLedger,
+    request: String,
+    trajectory: Vec<String>,
+    /// Tool output not yet screened for injection.
+    tool_text: Vec<String>,
+    blocks: usize,
+    obs: Option<Observation>,
+    screened: (Option<f32>, Option<String>),
+    withheld: Option<Withheld>,
+    private: Option<PrivateApp>,
+}
+
+/// Whether what is on this screen is not to be shown to any model.
+pub type Withheld = Arc<dyn Fn(&Observation) -> bool + Send + Sync>;
+/// Whether the user keeps this app private.
+pub type PrivateApp = Arc<dyn Fn(&AppInfo) -> bool + Send + Sync>;
+
+impl std::fmt::Debug for Hands {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hands").field("request", &self.request).finish_non_exhaustive()
+    }
+}
+
+impl Hands {
+    /// `agent`'s model is not used.
+    pub async fn new(agent: Agent) -> Self {
+        let (takeover, can_take_over) = match agent.platform.kill_switch().map(|k| k.user_input()) {
+            Some(Ok(s)) => (s, true),
+            Some(Err(_)) | None => (futures::stream::pending().boxed(), false),
+        };
+        let actions = agent.app_action_list().await;
+        let mut set = agent.tool_set(can_take_over);
+        set.results = !actions.is_empty();
+        let mut specs: Vec<ToolSpec> = tools::specs(set).into_iter().filter(|s| !LOOPS_OWN.contains(&s.name.as_str())).collect();
+        let mut native = HashMap::new();
+        for a in &actions {
+            let Some(schema) = &a.input_schema else { continue };
+            let name = tools::native_name(&a.id);
+            if !set.offers(&name) || native.contains_key(&name) {
+                continue;
+            }
+            native.insert(name.clone(), a.id.clone());
+            specs.push(ToolSpec { name, description: a.description.clone(), parameters: schema.clone() });
+        }
+        let state = TaskState {
+            actions: actions.iter().map(|a| a.id.clone()).collect(),
+            tool_apps: tool_apps(&actions, &native),
+            general_tools: general_tools(&actions, &native),
+            ..TaskState::default()
+        };
+        Self {
+            agent,
+            set,
+            specs,
+            native,
+            takeover,
+            state,
+            ledger: ProvenanceLedger::new(),
+            request: String::new(),
+            trajectory: Vec::new(),
+            tool_text: Vec::new(),
+            blocks: 0,
+            obs: None,
+            screened: (None, None),
+            withheld: None,
+            private: None,
+        }
+    }
+
+    /// Tells the reviewer nothing of the screens that `w` picks out.
+    pub fn withhold(&mut self, w: Withheld) {
+        self.withheld = Some(w);
+    }
+
+    /// Tells no model the titles of the windows of such apps, nor what their
+    /// dialogs say.
+    pub fn keep_private(&mut self, p: PrivateApp) {
+        self.private = Some(p);
+    }
+
+    /// Brings the app a tool of its own works on to the front, to see how it
+    /// is there. Nothing if it has no window or is private.
+    pub async fn show_app_of(&mut self, tool: &str) {
+        let Some(id) = self.works_on(tool).map(str::to_owned) else { return };
+        let apps = self.agent.platform.apps();
+        if apps.frontmost().is_ok_and(|a| a.id == id) {
+            return;
+        }
+        let window = apps.windows().unwrap_or_default().into_iter().find(|w| w.app.id == id);
+        if let Some(w) = window.filter(|w| self.private.as_ref().is_none_or(|p| !p(&w.app)))
+            && apps.raise(&w).is_ok()
+        {
+            self.agent.wait_until_front(w.app.pid).await;
+            self.state.scope = Some(w.app);
+        }
+    }
+
+    /// Asks for the user's approval through `platform` from now on: each
+    /// conversation has its own way to. The Mac behind it is the same.
+    pub fn ask_through(&mut self, platform: Arc<dyn Platform>) {
+        self.agent.platform = platform;
+    }
+
+    /// The tools to offer, besides looking.
+    pub fn specs(&self) -> &[ToolSpec] {
+        &self.specs
+    }
+
+    /// The app a tool of its own works on, if it is one of an app's.
+    pub fn works_on(&self, tool: &str) -> Option<&str> {
+        self.state.tool_apps.iter().find(|(_, names)| names.iter().any(|n| n == tool)).map(|(app, _)| app.as_str())
+    }
+
+    /// The user asked for something new. What earlier tasks read stays known
+    /// as theirs, so it cannot leave unnoticed in this one.
+    pub fn begin(&mut self, request: &str) {
+        self.ledger.record(Origin::User, request);
+        request.clone_into(&mut self.request);
+        self.trajectory.clear();
+        self.blocks = 0;
+        self.state = TaskState {
+            actions: std::mem::take(&mut self.state.actions),
+            tool_apps: std::mem::take(&mut self.state.tool_apps),
+            general_tools: std::mem::take(&mut self.state.general_tools),
+            ..TaskState::default()
+        };
+    }
+
+    /// The user added to what they asked for.
+    pub fn also(&mut self, words: &str) {
+        self.ledger.record(Origin::User, words);
+        self.request.push_str("\nThen, while it was being done: ");
+        self.request.push_str(words);
+    }
+
+    /// Why the screen is of no use, and what is.
+    fn without_screen(&self, why: NoScreen) -> String {
+        let mut tools: Vec<&str> = self.native.keys().map(String::as_str).collect();
+        tools.sort_unstable();
+        let left = if tools.is_empty() { "No tool works without it.".to_owned() } else { format!("These tools need no screen: {}.", tools.join(", ")) };
+        format!("the screen cannot be seen or used now, since {}. {left}", why.why())
+    }
+
+    /// The same, before anything is tried; `None` while there is a screen. A
+    /// display that only sleeps is lit first.
+    pub async fn blind(&mut self) -> Option<String> {
+        let platform = self.agent.platform.clone();
+        if platform.no_screen() == Some(NoScreen::Asleep) {
+            platform.wake_display();
+            for _ in 0..10 {
+                if platform.no_screen() != Some(NoScreen::Asleep) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        }
+        platform.no_screen().map(|why| self.without_screen(why))
+    }
+
+    /// The screen last looked at.
+    pub fn observation(&self) -> Option<&Observation> {
+        self.obs.as_ref()
+    }
+
+    /// Looks at the screen: what [`Hands::act`] resolves its targets on.
+    pub async fn look(&mut self, cancel: &CancellationToken) -> Result<&Observation, PlatformError> {
+        if let Some(why) = self.agent.platform.no_screen() {
+            self.obs = None;
+            return Err(PlatformError::Refused(self.without_screen(why)));
+        }
+        if self.agent.platform.secure_input_active() {
+            return Err(PlatformError::Refused(SECURE_INPUT.into()));
+        }
+        let note = self.agent.bring_forward(&mut self.state.scope, cancel).await;
+        if let Some(n) = note {
+            tracing::debug!(note = %n, "looking");
+        }
+        // What is in the picture has to be checked for personal data first,
+        // and only the app in front says all that it shows.
+        let pictured = match (&self.private, self.agent.platform.apps().frontmost()) {
+            (Some(private), Ok(front)) => {
+                let waiting = match self.agent.platform.accessibility() {
+                    Some(ax) => ax.dialogs().await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let waiting = waiting.into_iter().filter(|d| !private(&d.app)).map(|d| d.app.pid);
+                Some(std::iter::once(front.pid).chain(waiting).collect::<Vec<_>>())
+            }
+            _ => None,
+        };
+        let mut obs = self.agent.observe_apps(pictured.as_deref()).await?;
+        if let Some(p) = &self.private {
+            obs.untold = obs.windows.iter().filter(|w| p(&w.app)).map(|w| w.id).collect();
+            obs.dialogs.retain(|d| !p(&d.app));
+        }
+        for _ in 0..4096 {
+            if !matches!(self.takeover.next().now_or_never(), Some(Some(_))) {
+                break;
+            }
+        }
+        let mut text = obs.screen_text();
+        for t in &text {
+            self.ledger.record(obs.origin(), t);
+        }
+        for w in obs.listed() {
+            if let Some(t) = &w.title {
+                self.ledger.record(Origin::of_surface(&w.app.id, None), t);
+            }
+        }
+        text.extend(obs.window_titles());
+        for d in &obs.dialogs {
+            self.ledger.record(Origin::App(d.app.id.clone()), &d.text);
+            text.push(d.text.clone());
+        }
+        text.append(&mut self.tool_text);
+        self.screened = self.agent.screen_injection(&[&text]).await;
+        self.state.seen.push(obs.seen());
+        Ok(self.obs.insert(obs))
+    }
+
+    /// Looks once more. A page that still shows what it did when last looked
+    /// at is usually loading, and waiting for it here is far quicker than
+    /// being asked again.
+    pub async fn look_again(&mut self, cancel: &CancellationToken) -> Result<&Observation, PlatformError> {
+        let was = self.obs.as_ref().map(Observation::seen);
+        self.look(cancel).await?;
+        if let Some(was) = was {
+            self.wait_for_page(&was, cancel).await?;
+        }
+        self.obs.as_ref().ok_or(PlatformError::Unsupported("looking"))
+    }
+
+    /// While a page reads as it did in `was`, looks again, for a moment.
+    async fn wait_for_page(&mut self, was: &SeenScreen, cancel: &CancellationToken) -> Result<(), PlatformError> {
+        for _ in 0..PAGE_LOOKS {
+            let same = self.obs.as_ref().is_some_and(|o| matches!(o.origin(), Origin::Web(_)) && o.seen().reads_like(was));
+            if !same || cancel.is_cancelled() {
+                break;
+            }
+            tokio::time::sleep(PAGE_WAIT).await;
+            self.state.seen.pop();
+            self.look(cancel).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs calls one after the other, planned on the same screen, and stops
+    /// at the first that does not go as planned. Saves the caller a round
+    /// trip for each. The screen is told once, as it is at the end.
+    pub async fn act_all(&mut self, calls: &[ToolCall], cancel: &CancellationToken) -> Acted {
+        let mut text = String::new();
+        let mut planned_on: Option<Vec<Element>> = None;
+        for (i, call) in calls.iter().enumerate() {
+            let last = i + 1 == calls.len();
+            let mut call = call.clone();
+            // Ids are new with every look, so a later step's target is found
+            // again by what it is.
+            if let Some(then) = &planned_on
+                && let Err(lost) = self.renew(&mut call, then)
+            {
+                return self.cut_short(text, i, &format!("{lost} is not on the screen any more"), calls.len()).await;
+            }
+            let ran = self.trajectory.len();
+            let a = self.act_quietly(&call, cancel).await;
+            if planned_on.is_none() {
+                planned_on = Some(a.1);
+            }
+            let a = a.0;
+            let (says, screen) = match a.text.split_once("\n\nThe screen now:").or_else(|| a.text.split_once(" Nothing on the screen changed.")) {
+                Some((says, _)) => (says.to_owned(), true),
+                None => (a.text.clone(), false),
+            };
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(&format!("{}. {}: {says}", i + 1, call.name));
+            if a.ended.is_some() {
+                return Acted { text, ended: a.ended, went: a.went };
+            }
+            if last {
+                if screen {
+                    text.push_str(&a.text[says.len()..]);
+                }
+                return Acted { text, ended: None, went: a.went };
+            }
+            if self.trajectory.len() == ran {
+                return Acted { went: a.went, ..self.cut_short(text, i + 1, "that step was not run", calls.len()).await };
+            }
+            if a.went == Went::Badly {
+                return Acted { went: a.went, ..self.cut_short(text, i + 1, "that step did not work", calls.len()).await };
+            }
+        }
+        Acted { text, ended: None, went: Went::Well }
+    }
+
+    /// Ends a run of steps early, with the screen as it is.
+    async fn cut_short(&mut self, mut text: String, done: usize, why: &str, all: usize) -> Acted {
+        let left = all - done;
+        let steps = if left == 1 { "1 more step was".to_owned() } else { format!("{left} more steps were") };
+        text.push_str(&format!("\n{steps} not run: {why}."));
+        if let Some(obs) = &self.obs {
+            text.push_str(&format!("\n\nThe screen now:\n{}{UNTRUSTED_NOTE}", obs.outline()));
+        }
+        Acted { text: text.trim_start().to_owned(), ended: None, went: Went::NotRun }
+    }
+
+    /// Runs one call, and gives what was on the screen it was planned on.
+    async fn act_quietly(&mut self, call: &ToolCall, cancel: &CancellationToken) -> (Acted, Vec<Element>) {
+        if self.obs.is_none() {
+            let _ = self.look(cancel).await;
+        }
+        let then = self.obs.as_ref().and_then(|o| o.tree.as_ref()).map(|t| t.elements.clone()).unwrap_or_default();
+        (self.act(call, cancel).await, then)
+    }
+
+    /// Points a call's element ids, taken from the screen `then`, at the same
+    /// elements on the screen now. The one that is gone, if one is.
+    fn renew(&self, call: &mut ToolCall, then: &[Element]) -> Result<(), String> {
+        let Ok(mut args) = serde_json::from_str::<serde_json::Value>(&call.arguments) else { return Ok(()) };
+        let now = self.obs.as_ref().and_then(|o| o.tree.as_ref()).map(|t| t.elements.as_slice()).unwrap_or_default();
+        let same = |a: &Element, b: &Element| a.role == b.role && a.label == b.label;
+        for key in ["target", "from", "to"] {
+            let Some(id) = args.get(key).and_then(|v| v.as_str()).map(str::to_owned) else { continue };
+            let Some(old) = then.iter().find(|e| e.id.to_string() == id) else { continue };
+            // Among several alike, the one in the same place in the row.
+            let nth = then.iter().take_while(|e| e.id != old.id).filter(|e| same(e, old)).count();
+            let found = now.iter().filter(|e| same(e, old)).nth(nth);
+            let Some(new) = found else { return Err(format!("{} \"{}\"", old.role, old.label)) };
+            args[key] = serde_json::Value::String(new.id.to_string());
+        }
+        call.arguments = args.to_string();
+        Ok(())
+    }
+
+    /// Runs one call.
+    pub async fn act(&mut self, call: &ToolCall, cancel: &CancellationToken) -> Acted {
+        let going_on = |text: String| Acted { text, ended: None, went: Went::NotRun };
+        let needs_screen = is_screen_action(call);
+        let blind = self.agent.platform.no_screen();
+        if let Some(why) = blind {
+            if needs_screen {
+                self.obs = None;
+                return going_on(format!("Not run: {}", self.without_screen(why)));
+            }
+            // There is nothing to see, and this does not need to.
+            self.obs.get_or_insert_default();
+        }
+        if self.obs.is_none() || (needs_screen && self.agent.platform.secure_input_active()) {
+            if let Err(e) = self.look(cancel).await {
+                return going_on(format!("Not run: {e}"));
+            }
+        } else if !self.tool_text.is_empty() {
+            // What a tool just read is judged before anything acts on it.
+            let text = std::mem::take(&mut self.tool_text);
+            let (score, error) = self.agent.screen_injection(&[&text]).await;
+            let worst = [self.screened.0, score].into_iter().flatten().reduce(f32::max);
+            self.screened = (worst, error.or(self.screened.1.take()));
+        }
+        let Some(obs) = self.obs.take() else { return going_on("Not run: the screen could not be seen.".into()) };
+        let outline = obs.outline();
+        let ctx = StepContext {
+            user_request: self.request.clone(),
+            trajectory: self.trajectory.clone(),
+            screen_summary: match &self.withheld {
+                Some(w) if w(&obs) => "(not shown: the user keeps this app private)".into(),
+                _ => outline.chars().take(4000).collect(),
+            },
+            injection_score: self.screened.0,
+            injection_error: self.screened.1.clone(),
+        };
+        let before = self.trajectory.len();
+        let mut screen_changed = false;
+        let started = std::time::Instant::now();
+        let result = self
+            .agent
+            .step(
+                call,
+                self.set,
+                &self.native,
+                &obs,
+                &ctx,
+                &mut self.ledger,
+                &mut self.takeover,
+                &mut screen_changed,
+                &mut self.blocks,
+                &mut self.state,
+                (&mut self.trajectory, &mut self.tool_text),
+                cancel,
+            )
+            .await;
+        let ran = self.trajectory.len() > before;
+        tracing::debug!(tool = %call.name, ran, ms = started.elapsed().as_millis(), "acted");
+        let mut went = if ran { Went::Well } else { Went::NotRun };
+        let (mut text, ended) = match result {
+            StepResult::Continue(m) => (self.state.note_repeat(call, m).0, None),
+            StepResult::Failed(m) => {
+                went = Went::Badly;
+                (self.state.note_repeat(call, m).0, None)
+            }
+            StepResult::Circled(m) => {
+                went = Went::Unseen;
+                (m, None)
+            }
+            StepResult::Acknowledged(m) => (m, None),
+            StepResult::Finish(o) => (format!("The task ends here: {o:?}"), Some(o)),
+        };
+        if ended.is_none() && self.blocks >= self.agent.config.max_blocks {
+            text.push_str(" That was blocked for safety more than once. Stop, and tell the user what you could not do.");
+        }
+        let was = obs.seen();
+        if !needs_screen {
+            // A tool of an app may have changed what it shows; ids from
+            // before it are not to be used after it.
+            // Nor is the want of a screen, once there is one again.
+            if blind.is_none() && (self.works_on(&call.name).is_none() || !ran) {
+                self.obs = Some(obs);
+            }
+            return Acted { text, ended, went };
+        }
+        if ended.is_some() {
+            return Acted { text, ended, went };
+        }
+        if ran {
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = tokio::time::sleep(self.agent.config.settle) => {}
+            }
+        }
+        let looking = std::time::Instant::now();
+        let mut seen = self.look(cancel).await.map(|_| ());
+        if ran && seen.is_ok() {
+            seen = self.wait_for_page(&was, cancel).await;
+        }
+        let seen = seen.and_then(|()| self.obs.as_ref().ok_or(PlatformError::Unsupported("looking")));
+        tracing::debug!(ms = looking.elapsed().as_millis(), "looked again");
+        match seen {
+            Ok(now) if now.seen().looks_like(&was) => {
+                if went == Went::Well {
+                    went = Went::Unseen;
+                }
+                let outline = now.outline();
+                text.push_str(&format!(" Nothing on the screen changed. It shows, with new ids:\n{outline}{UNTRUSTED_NOTE}"));
+            }
+            Ok(now) => {
+                let outline = now.outline();
+                text.push_str(&format!("\n\nThe screen now:\n{outline}{UNTRUSTED_NOTE}"));
+            }
+            Err(e) => text.push_str(&format!(" The screen after it could not be seen: {e}")),
+        }
+        Acted { text, ended, went }
+    }
+}

@@ -1,0 +1,122 @@
+<p align="center"><img src="assets/icon.png" width="128" alt="Stoop: a diving falcon"></p>
+
+<h1 align="center">Stoop</h1>
+
+<p align="center"><b>Talk to your Mac, and GitHub Copilot does it.</b><br>
+A native macOS voice assistant: full-duplex speech, computer use and MCP, with Copilot CLI as its brain.</p>
+
+<p align="center">
+<a href="https://github.com/rootfs/stoop/releases"><img alt="Release" src="https://img.shields.io/github/v/release/rootfs/stoop?include_prereleases"></a>
+<a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+<img alt="macOS 14+, Apple silicon" src="https://img.shields.io/badge/macOS_14%2B-Apple_silicon-black">
+</p>
+
+<p align="center"><img src="assets/demo.webp" width="720" alt="The Stoop panel: it listens, looks at the screen, answers a question about tomorrow's calendar, and asks before it sends or pays"></p>
+
+## Copilot is the brain, Stoop is the body
+
+Most desktop assistants build their own agent. Stoop does not: it hands every thought to
+[Copilot CLI](https://github.com/github/copilot-cli), a complete agent harness, and puts all of its own work into what a
+harness lacks: a voice, a face, and hands on your Mac.
+
+```mermaid
+flowchart LR
+    you(("You"))
+
+    subgraph stoop["🦅 Stoop · interaction and native UI, on your Mac"]
+        direction TB
+        voice["<b>Voice</b><br/>full duplex · interrupt any time<br/>local speech to text and back"]
+        ui["<b>Native UI</b><br/>Liquid Glass panel · menu bar<br/>⌥Space or “Hey Stoop”"]
+        gate["<b>Gate</b><br/>private data stays here<br/>risky actions are checked"]
+        hands["<b>Hands</b><br/>see, click, type · app tools<br/>served to Copilot as MCP"]
+    end
+
+    subgraph copilot["🧠 GitHub Copilot CLI · brain and control"]
+        direction TB
+        loop["<b>Agent loop</b><br/>plans, calls tools, recovers"]
+        models["<b>Models</b><br/>any that Copilot offers"]
+        memory["<b>Sessions</b><br/>memory that outlives a restart"]
+        mcp["<b>MCP and tools</b><br/>your servers, sub-agents, web"]
+        auth["<b>Account</b><br/>sign-in, plan, policy"]
+    end
+
+    mac["Your apps"]
+
+    you <--> voice
+    you <--> ui
+    voice --> gate
+    gate -- "words, over ACP" --> loop
+    loop -- "answer, spoken live" --> voice
+    loop -- "tool calls, over MCP" --> gate
+    gate --> hands
+    hands <--> mac
+    loop --- models
+    loop --- memory
+    loop --- mcp
+    loop --- auth
+```
+
+| | Copilot CLI | Stoop |
+|---|---|---|
+| **Role** | Thinks and decides | Listens, speaks, shows, acts |
+| **Owns** | Models, agent loop, sessions, MCP servers, sign-in | Audio, turn-taking, panel, screen, keyboard and mouse, safety |
+| **Gets better when** | Copilot ships a new model or tool | Talking to a Mac feels more natural |
+
+No agent framework, no API keys, no second subscription: two open protocols,
+[ACP](https://agentclientprotocol.com) and [MCP](https://modelcontextprotocol.io), join the halves.
+
+## What it does
+
+- **Talks like a person.** It listens while it speaks and works. Cut in, correct it, or add to a request half-way.
+- **Uses your Mac.** Reads the screen through accessibility, falls back to pictures, and prefers an app's own tools.
+- **Finishes the job.** When a step fails it looks at the screen, answers what is in the way, tries another way, or asks.
+- **Sleeps quietly.** Asleep, the microphone is closed and nothing runs; macOS itself listens for the phrase.
+- **Works with the lid closed**, through web pages, MCP servers and app tools.
+
+## Install
+
+Apple silicon, macOS 14 or later, about 6 GB of free memory for speech.
+
+1. Get the `.dmg` from [Releases](https://github.com/rootfs/stoop/releases) and drag Stoop to Applications.
+2. Install [Copilot CLI](https://github.com/github/copilot-cli), run `copilot`, and sign in with `/login`.
+3. Install [oMLX](https://github.com/jundot/omlx/releases), start its server on port 8000, and download
+   `Qwen3-ASR-1.7B-8bit` and `Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit` in it. They only hear and speak.
+4. Open Stoop, grant what it asks for, and press **⌥Space**. For a wake phrase, choose *Set Up “Hey Stoop”…* in its menu.
+
+If macOS cannot check the app, allow it once under System Settings → Privacy & Security → Open Anyway.
+
+## Private and safe
+
+- **Audio never leaves the Mac.** Copilot gets text, and pictures of the app being worked on when it needs them.
+- **Personal data is swapped for stand-ins** such as `[email-1]`, and put back only here. A model finds it and can miss some,
+  so list apps and sites that must never be shown under `private`; mail, chat and password apps already are.
+- **Risky actions are checked.** Sending can be stopped by a word; paying needs your finger.
+
+<p align="center"><img src="assets/asks.png" width="360" alt="About to send a message: say stop, or press the button"> <img src="assets/touch-id.png" width="360" alt="Paying a bill: confirm with Touch ID"></p>
+
+Choose the level in the menu:
+
+| | Full (default) | Quick | Off |
+|---|---|---|---|
+| Rules, planted instructions, personal data on its way out | ✓ | ✓ | |
+| A second Copilot model reviews the action | ✓ | | |
+| Sending waits 3 s; buying and security settings need Touch ID | ✓ | by rule only | |
+
+At every level passwords are never typed, and touching the mouse or keyboard stops it. Copilot's other MCP servers run
+outside this gate; each use is announced.
+
+## Configure and build
+
+Settings are in `~/Library/Application Support/Stoop/config.toml`: model, voice, privacy, safety. See
+[config.example.toml](config.example.toml). MCP servers you added with `copilot mcp add`, and
+Copilot's own `web` and `task` (sub-agent) tools, work once named under `tools`.
+
+```sh
+scripts/macos-app.sh       # build, sign and install the app and the stoop command
+scripts/speech-server.sh   # serve only the two speech models
+cargo test                 # needs no models
+```
+
+## License
+
+[Apache 2.0](LICENSE). Stoop is an independent project, not affiliated with GitHub or Apple. A *stoop* is a falcon's dive.

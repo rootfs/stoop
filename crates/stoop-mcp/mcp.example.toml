@@ -1,0 +1,46 @@
+# Copy to mcp.toml in Stoop's data folder (~/Library/Application Support/Stoop,
+# or profiles/<name> under it). Each [[server]] is an MCP server started over
+# stdio with a scrubbed environment; its tools become app actions named
+# mcp.<server>.<tool>, offered to the model with the server's own schema.
+# Tools the server marks readOnlyHint run without the countdown; those it
+# marks destructiveHint always wait for it; the safety reviewer judges the
+# rest by their description. Set trust_annotations = false for a server whose
+# annotations you do not trust: every tool then waits for the countdown.
+# app is the bundle id of the app a server works on: while that app is in
+# front, Stoop prefers the server's tools and uses the screen for what they
+# do not cover and to check the result. Leave app out for a server that works
+# on no app in particular (reading web pages, files); a session limited to
+# some apps offers their tools and those of the servers it names.
+# keynote: https://github.com/andyyaro/mcp-keynote (clone it, then set the path)
+# browser: https://github.com/ChromeDevTools/chrome-devtools-mcp (a fresh,
+# temporary Chrome profile; usage statistics and update checks off; no page
+# scripts or file: URLs from tool calls; one page at a time, so no pageId).
+# web: https://github.com/modelcontextprotocol/servers/tree/main/src/fetch
+# (reads a page as Markdown, a part at a time; refuses private addresses).
+# Pin exact versions: a server runs with your user's rights. roots lists the
+# only folders a server may write files to, such as screenshots of figures.
+
+[[server]]
+name = "keynote"
+app = "com.apple.iWork.Keynote"
+command = "uv"
+args = ["--directory", "/path/to/mcp-keynote", "run", "keynote-mcp"]
+tools = ["list_presentations", "get_presentation_info", "describe_deck", "get_slide_content", "get_speaker_notes", "create_presentation", "add_slide", "set_slide_content", "add_bullet_list", "add_image", "edit_text_item", "set_speaker_notes", "delete_slide", "select_slide", "save_presentation"]
+timeout_secs = 120
+
+[[server]]
+name = "browser"
+app = "com.google.Chrome"
+command = "npx"
+args = ["-y", "chrome-devtools-mcp@1.17.0", "--isolated", "--no-usage-statistics", "--no-performance-crux", "--no-page-id-routing", "--no-javascript-evaluation", "--no-file-navigations"]
+env = { CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY = "1", CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS = "1" }
+tools = ["new_page", "navigate_page", "list_pages", "select_page", "take_snapshot", "click", "fill", "wait_for", "take_screenshot"]
+roots = ["/tmp/stoop-assets"]
+timeout_secs = 120
+
+[[server]]
+name = "web"
+command = "uvx"
+args = ["mcp-server-fetch@2026.12.18", "--no-readability-js"]
+tools = ["fetch"]
+timeout_secs = 60

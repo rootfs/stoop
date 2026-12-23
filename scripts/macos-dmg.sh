@@ -1,0 +1,48 @@
+#!/bin/bash
+# Builds Stoop.app and puts it in a disk image to give to others:
+# target/release-dmg/Stoop-<version>-arm64.dmg, with its checksum beside it.
+#
+# STOOP_SIGNING_IDENTITY  a "Developer ID Application" identity in the
+#                         keychain. Without it the app is signed ad hoc, and
+#                         macOS makes whoever downloads it confirm the first
+#                         start in System Settings.
+# STOOP_NOTARY_PROFILE    a notarytool keychain profile; with both, the image
+#                         is notarized and opens like any other app.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+identity="${STOOP_SIGNING_IDENTITY:--}"
+cd "$root"
+
+version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "stoop"))')"
+export MACOSX_DEPLOYMENT_TARGET=14.0
+
+command -v cargo-packager >/dev/null || cargo install --locked cargo-packager
+cargo packager -q -p stoop --formats app
+
+app="$root/target/packager/Stoop.app"
+stamp=--timestamp
+[[ "$identity" == - ]] && stamp=--timestamp=none
+codesign --force --options runtime "$stamp" --entitlements "$root/macos/entitlements.plist" --sign "$identity" "$app"
+codesign --verify --strict "$app"
+
+out="$root/target/release-dmg"
+name="Stoop-$version-arm64.dmg"
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
+rm -rf "$out"
+mkdir -p "$out"
+ditto "$app" "$stage/Stoop.app"
+ln -s /Applications "$stage/Applications"
+hdiutil create -quiet -volname Stoop -srcfolder "$stage" -fs HFS+ -format UDZO "$out/$name"
+
+if [[ "$identity" != - ]]; then
+  codesign --force --timestamp --sign "$identity" "$out/$name"
+  if [[ -n "${STOOP_NOTARY_PROFILE:-}" ]]; then
+    xcrun notarytool submit "$out/$name" --keychain-profile "$STOOP_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$out/$name"
+  fi
+fi
+
+(cd "$out" && shasum -a 256 "$name" >"$name.sha256")
+echo "$out/$name"

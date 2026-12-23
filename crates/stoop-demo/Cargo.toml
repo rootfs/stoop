@@ -1,0 +1,47 @@
+[package]
+name = "stoop-demo"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Live reviewer (perception → critique) and the rig that records the public demo: virtual microphone, persona voice, window-only recorder, privacy checks."
+
+[dependencies]
+async-trait = "0.1.92"
+futures = "0.3.34"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["rt", "sync", "macros", "time", "process", "io-util", "fs"] }
+tokio-util = "0.7.20"
+tracing = "0.1.45"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+regex = "1"
+sha2 = "0.11.3"
+hex = "0.4.3"
+fastrand = "2"
+stoop-core = { version = "0.1.0", path = "../stoop-core" }
+stoop-guard = { version = "0.1.0", path = "../stoop-guard" }
+stoop-models = { version = "0.1.0", path = "../stoop-models" }
+stoop-platform = { version = "0.1.0", path = "../stoop-platform" }
+stoop-speech = { version = "0.1.0", path = "../stoop-speech", default-features = false }
+jsonrepair-rs = "0.2.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-vision = "0.3.2"
+objc2-screen-capture-kit = "0.3.2"
+objc2-core-media = "0.3.2"
+objc2-core-video = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-core-foundation = "0.3.2"
+dispatch2 = "0.3.1"
+block2 = "0.6.2"
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["full", "test-util"] }
+
+[lints]
+workspace = true

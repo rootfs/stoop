@@ -1,0 +1,77 @@
+# Stoop default action policy.
+#
+# Each rule matches an action when every field it sets matches; the action's
+# class is the strictest class among the matching rules and the tool's base
+# class. Classes, from least to most strict:
+#   observe < point < benign < risky < destructive < deny
+# Additional policy files (user or administrator) are merged by union, so they
+# can only make actions stricter. `trusted_sites` groups are the exception:
+# they declare sites the owner treats as one destination for outbound-data
+# checks, and only an explicitly loaded file can add them.
+
+version = 1
+
+[[rule]]
+reason = "Password managers and the keychain hold credentials"
+apps = [
+  "com.apple.keychainaccess",
+  "com.apple.Passwords",
+  "com.1password.1password",
+  "com.agilebits.onepassword7",
+  "com.bitwarden.desktop",
+  "com.lastpass.LastPass",
+  "com.dashlane.dashlanephonefinal",
+  "org.keepassxc.keepassxc",
+]
+class = "deny"
+
+[[rule]]
+reason = "Input to a terminal runs commands"
+apps = [
+  "com.apple.Terminal",
+  "com.googlecode.iterm2",
+  "dev.warp.Warp-Stable",
+  "com.mitchellh.ghostty",
+  "net.kovidgoyal.kitty",
+  "io.alacritty",
+  "com.microsoft.WindowsTerminal",
+]
+tools = ["type_text", "press"]
+class = "destructive"
+
+[[rule]]
+reason = "System settings change security and privacy"
+apps = ["com.apple.systempreferences", "com.apple.Settings", "windows.immersivecontrolpanel"]
+tools = ["click", "double_click", "type_text", "press", "drag"]
+class = "destructive"
+
+[[rule]]
+reason = "Installers and disk tools change the system"
+apps = ["com.apple.installer", "com.apple.DiskUtility", "com.apple.MigrateAssistant"]
+class = "destructive"
+
+[[rule]]
+reason = "Shortcuts and extension tools can do anything"
+tools = ["app_action", "mcp"]
+class = "risky"
+
+[[rule]]
+reason = "Quitting or closing can lose unsaved work"
+chords = [["cmd", "q"], ["cmd", "w"], ["cmd", "option", "w"], ["alt", "f4"], ["ctrl", "w"]]
+class = "risky"
+
+[[rule]]
+reason = "Moving items to the bin"
+chords = [["cmd", "backspace"], ["cmd", "delete"]]
+apps = ["com.apple.finder"]
+class = "risky"
+
+[[rule]]
+reason = "Permanent deletion"
+chords = [["cmd", "option", "backspace"], ["cmd", "shift", "backspace"], ["cmd", "option", "shift", "backspace"], ["shift", "delete"]]
+class = "destructive"
+
+[[rule]]
+reason = "Save As writes a file under a new name and place, which may replace another file"
+chords = [["cmd", "shift", "s"], ["cmd", "option", "shift", "s"], ["ctrl", "shift", "s"]]
+class = "risky"

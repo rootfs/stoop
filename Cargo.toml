@@ -1,0 +1,101 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.90"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "deny"
+print_stdout = "warn"
+
+[package]
+name = "stoop"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Talk to your Mac, and GitHub Copilot does it: a native macOS voice assistant with full-duplex speech, computer use and MCP"
+repository = "https://github.com/rootfs/stoop"
+readme = "README.md"
+keywords = ["copilot", "voice-assistant", "computer-use", "macos", "mcp"]
+categories = ["command-line-utilities", "accessibility", "multimedia::audio"]
+
+[dependencies]
+agent-client-protocol = { version = "5.10.0", features = ["process"] }
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+futures = "0.3.34"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rand = "0.9"
+rmcp = { version = "3.17.0", features = ["server", "transport-streamable-http-server"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+tokio-util = "0.7.20"
+toml = "0.9"
+toml_edit = "0.23"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+stoop-app = { version = "0.1.0", path = "crates/stoop-app" }
+stoop-core = { version = "0.1.0", path = "crates/stoop-core" }
+stoop-models = { version = "0.1.0", path = "crates/stoop-models" }
+stoop-platform = { version = "0.1.0", path = "crates/stoop-platform" }
+stoop-speech = { version = "0.1.0", path = "crates/stoop-speech" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3.1"
+global-hotkey = "0.11"
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-quartz-core = "0.3.2"
+
+[lints]
+workspace = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["test-util"] }
+stoop-guard = { version = "0.1.0", path = "crates/stoop-guard" }
+
+[package.metadata.packager]
+product-name = "Stoop"
+identifier = "app.stoop"
+description = "Talk to your Mac and have it done"
+out-dir = "target/packager"
+binaries-dir = "target/release"
+before-packaging-command = "cargo build --release"
+binaries = [{ path = "stoop", main = true }]
+formats = ["app"]
+icons = ["macos/Stoop.icns"]
+
+[package.metadata.packager.macos]
+minimum-system-version = "14.0"
+background-app = true
+info-plist-path = "macos/Info.plist"
+entitlements = "macos/entitlements.plist"

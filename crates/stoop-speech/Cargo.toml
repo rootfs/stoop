@@ -1,0 +1,51 @@
+[package]
+name = "stoop-speech"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Full-duplex voice: VAD, model-driven end of turn, barge-in and voice routing"
+
+[features]
+default = ["smart-turn"]
+# Smart Turn v3 end-of-turn model through ONNX Runtime. Prebuilt runtimes
+# exist for macOS, iOS, Windows, Linux and Android; turn it off to build
+# without ONNX Runtime (the turn detector is then supplied by the caller).
+smart-turn = ["dep:ort", "dep:stoop-onnx"]
+# CoreML execution provider for the turn model on Apple platforms.
+coreml = ["smart-turn", "ort/coreml"]
+# DirectML execution provider for the turn model on Windows.
+directml = ["smart-turn", "ort/directml"]
+
+[dependencies]
+async-trait = "0.1.92"
+earshot = "2.0.0"
+futures = "0.3.34"
+hex = "0.4.3"
+realfft = "3.5.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
+rubato = "5.1.1"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["rt", "sync", "macros", "time", "fs", "io-util"] }
+tokio-util = "0.7.20"
+tracing = "0.1.45"
+unicode-script = "0.5.9"
+unicode-segmentation = "1.12.0"
+stoop-core = { version = "0.1.0", path = "../stoop-core" }
+stoop-onnx = { version = "0.1.0", path = "../stoop-onnx", optional = true }
+stoop-platform = { version = "0.1.0", path = "../stoop-platform" }
+
+[dependencies.ort]
+version = "=2.0.0-rc.15"
+optional = true
+default-features = false
+features = ["std", "tracing", "download-binaries", "tls-rustls", "copy-dylibs", "api-24"]
+
+[dev-dependencies]
+hound = "3.5.1"
+tokio = { version = "1.55.0", features = ["full", "test-util"] }
+
+[lints]
+workspace = true

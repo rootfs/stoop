@@ -1,0 +1,13 @@
+[package]
+name = "stoop-onnx"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

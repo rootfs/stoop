@@ -1,0 +1,47 @@
+# ~/Library/Application Support/Stoop/config.toml
+# Everything here is optional; these are the defaults unless noted.
+
+# The model GitHub hosts that does the thinking, and how long it thinks first.
+model = "gpt-6.2-sol"
+effort = "low"           # "medium" for harder work; it answers later
+
+# Apps and sites a remote model is not shown. Naming the list replaces it.
+# private = ["Messages", "Mail", "mybank.com"]
+
+# More of Copilot CLI's tools: "web", "task", or the name of an MCP server you
+# added with `copilot mcp add`. Each use is announced and can be stopped.
+# tools = ["web"]
+
+# How much is checked before an action runs:
+#   "full"   rules, detectors, and a second look at what an action would do.
+#            That takes most of a second.
+#   "quick"  no review. What the rules and detectors notice still waits or
+#            asks for Touch ID, but a button that sends or deletes is not
+#            known for one, and is pressed at once.
+#   "off"    nothing waits and nothing asks. Passwords are still never typed.
+# What may leave this Mac is a separate matter (see private); this does not
+# change it.
+safety = "full"
+
+# Seconds a risky action waits for you to stop it.
+countdown = 3
+
+# The voice, one for every language: vivian, serena, ryan, aiden, dylan, eric,
+# uncle_fu, ono_anna or sohee.
+voice = "vivian"
+# voice_style = "Speak in a calm, warm, friendly and steady voice, at an even, natural pace."
+
+# Seconds without a word after which the app goes to sleep; 0 for never. When it
+# has just been called, it waits at least 30 for the first word. It never sleeps in
+# the middle of something, and stays five minutes if it has asked you something.
+sleep_after = 60
+
+# Leave this empty to have macOS listen for "Hey Stoop" (menu: Set Up "Hey
+# Stoop"). Stoop's own microphone is then closed while it sleeps. With a phrase
+# here Stoop listens for it itself: everything said near this Mac is written
+# down on this Mac, looked through for the phrase, and forgotten. That takes far
+# more power, but a request can follow in the same breath.
+wake_phrase = ""
+
+# Where the speech server listens on this Mac.
+server_port = 8000

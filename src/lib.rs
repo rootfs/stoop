@@ -1,0 +1,18 @@
+//! Talk to your Mac and have it done.
+//!
+//! GitHub Copilot CLI does the thinking ([`brain`]): models, conversation,
+//! compaction, MCP. This Mac does what must be here: it listens and speaks
+//! (`stoop_app::talk`), acts under guard ([`hands`]), and decides what may
+//! leave ([`boundary`]). [`assistant`] joins them.
+
+pub mod aside;
+pub mod assistant;
+pub mod boundary;
+pub mod brain;
+pub mod config;
+pub mod doing;
+pub mod hands;
+pub mod judge;
+pub mod level;
+pub mod path;
+pub mod ui;

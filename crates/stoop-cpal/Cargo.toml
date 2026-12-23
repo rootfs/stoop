@@ -1,0 +1,17 @@
+[package]
+name = "stoop-cpal"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Duplex audio through cpal, shared by the platform plugins."
+
+[dependencies]
+async-trait = "0.1.92"
+cpal = "0.18.2"
+futures = "0.3.34"
+stoop-platform = { version = "0.1.0", path = "../stoop-platform" }
+
+[lints]
+workspace = true

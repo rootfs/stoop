@@ -1,0 +1,23 @@
+[package]
+name = "stoop-apple"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Pieces of the macOS plugin: LocalAuthentication, microphone grant."
+
+[dependencies]
+async-trait = "0.1.92"
+futures = "0.3.34"
+stoop-platform = { version = "0.1.0", path = "../stoop-platform" }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-av-foundation = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-local-authentication = "0.3.2"
+
+[lints]
+workspace = true

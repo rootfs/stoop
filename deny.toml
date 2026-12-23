@@ -1,0 +1,41 @@
+# Supply-chain policy: permissive licences only, no known-vulnerable or
+# yanked crates, crates only from crates.io.
+
+[graph]
+all-features = false
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+]
+confidence-threshold = 0.9
+exceptions = [
+    # SQLite's public-domain blessing and libtomcrypt's WTFPL, inside SQLCipher.
+    { crate = "sqlcipher-src", allow = ["blessing", "WTFPL"] },
+    # Mozilla's root-certificate data.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+    # File-level copyleft, used unmodified (via dirs).
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

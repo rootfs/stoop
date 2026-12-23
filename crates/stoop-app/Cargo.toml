@@ -1,0 +1,38 @@
+[package]
+name = "stoop-app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+dirs = "7.0.0"
+futures = "0.3.34"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-std", "io-util", "sync"] }
+tokio-util = "0.7.20"
+tracing = "0.1.45"
+stoop-core = { version = "0.1.0", path = "../stoop-core" }
+stoop-guard = { version = "0.1.0", path = "../stoop-guard" }
+stoop-mcp = { version = "0.1.0", path = "../stoop-mcp" }
+stoop-web = { version = "0.1.0", path = "../stoop-web" }
+stoop-models = { version = "0.1.0", path = "../stoop-models" }
+stoop-platform = { version = "0.1.0", path = "../stoop-platform" }
+stoop-speech = { version = "0.1.0", path = "../stoop-speech" }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+
+[lints]
+workspace = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+stoop-apple = { version = "0.1.0", path = "../stoop-apple" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.192"
+stoop-macos = { version = "0.1.0", path = "../stoop-macos" }
+stoop-demo = { version = "0.1.0", path = "../stoop-demo" }

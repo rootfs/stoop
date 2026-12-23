@@ -1,0 +1,25 @@
+[package]
+name = "stoop-mcp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Model Context Protocol servers (for example Keynote or browser automation) as app actions."
+
+[dependencies]
+async-trait = "0.1.92"
+rmcp = { version = "3.16.0", default-features = false, features = ["client", "transport-child-process"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["process", "time", "sync"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+stoop-platform = { version = "0.1.0", path = "../stoop-platform" }
+
+[dev-dependencies]
+rmcp = { version = "3.16.0", default-features = false, features = ["client", "server", "macros", "transport-child-process"] }
+tokio = { version = "1.55.0", features = ["full"] }
+
+[lints]
+workspace = true
