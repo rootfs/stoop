@@ -19,8 +19,8 @@ Stoop is inspired by [OpenAI's Skydive](https://openai.com/index/meet-skydive/),
 work. Skydive works the screen. Stoop works the screen *and* goes past it:
 
 > **Tools first, screen when needed.** Where an app has MCP tools, one call does what would take many clicks. Where it has
-> none, Stoop sees, clicks and types as you would. It mixes the two within one task, and the MCP servers you already have
-> plug straight in.
+> none, Stoop sees, clicks and types as you would. It mixes the two within one task, and you can reuse the MCP
+> servers you already have.
 
 Most desktop assistants build their own agent. Stoop does not: it hands every thought to
 [Copilot CLI](https://github.com/github/copilot-cli), a complete agent harness, and puts all of its own work into what a
