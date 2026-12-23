@@ -15,6 +15,9 @@ A native macOS voice assistant: full-duplex speech, computer use and MCP, with C
 
 ## Copilot is the brain, Stoop is the body
 
+Stoop is inspired by [OpenAI's Skydive](https://openai.com/index/meet-skydive/), which lets you talk to your Mac and watch it
+work. It is an open source take on that idea, with a different brain: the Copilot you already have.
+
 Most desktop assistants build their own agent. Stoop does not: it hands every thought to
 [Copilot CLI](https://github.com/github/copilot-cli), a complete agent harness, and puts all of its own work into what a
 harness lacks: a voice, a face, and hands on your Mac.
@@ -84,4 +87,4 @@ cargo test                 # needs no models
 
 ## License
 
-[Apache 2.0](LICENSE). Stoop is an independent project, not affiliated with GitHub or Apple. A *stoop* is a falcon's dive.
+[Apache 2.0](LICENSE). Stoop is an independent project, not affiliated with GitHub, OpenAI or Apple. A *stoop* is a falcon's dive.
