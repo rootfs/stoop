@@ -29,11 +29,12 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use stoop_app::speech::Speech;
-use stoop_core::agent::{Agent, Hands, Observation, Outcome, Went};
+use stoop_core::agent::{UNTRUSTED_NOTE, says_and_shows, Agent, Hands, Observation, Outcome, Went};
 use stoop_core::model::ToolCall;
 use stoop_platform::Platform;
 
 use crate::boundary::Boundary;
+use crate::told::Told;
 use crate::doing::{Watch, describe};
 use crate::brain;
 
@@ -150,6 +151,7 @@ struct Inner {
     tools: Vec<Tool>,
     watch: Arc<Watch>,
     trouble: Mutex<Trouble>,
+    told: Mutex<Told>,
 }
 
 #[derive(Clone)]
@@ -227,7 +229,13 @@ impl Server {
         hands.keep_private(Arc::new(move |a| line.is_private_app(a)));
         let none = json!({ "type": "object", "properties": {} });
         let mut tools = vec![
-            tool(LOOK, "See what is on the screen: the app in front, its windows, and its controls and text with ids to act on.", none.clone(), true),
+            tool(
+                LOOK,
+                "See what is on the screen: the app in front, its windows, and its controls and text with ids to act on. Not needed \
+after an action, whose answer has the screen, or what is different on it.",
+                none.clone(),
+                true,
+            ),
             tool(
                 PICTURE,
                 "A picture of the app in front, for what words do not tell: layout, images, charts. look is quicker. With screen: \
@@ -253,12 +261,13 @@ by calling you.",
                 true,
             ));
         }
-        // What one step can be: the screen's tools, not an app's own.
-        let kinds: Vec<&str> = hands.specs().iter().map(|s| s.name.as_str()).filter(|n| !n.contains("__") && *n != "more").collect();
+        let kinds: Vec<&str> = hands.specs().iter().map(|s| s.name.as_str()).filter(|n| *n != "more").collect();
         tools.push(tool(
             STEPS,
-            "Do several things on the screen in one go, when you know them all from what you see: each step is one of the other \
-tools with its arguments. They run in order and stop at the first that does not work. Much quicker than one at a time.",
+            "Do several things in one go: each step is one of the other tools with its arguments, those of apps and web__read \
+too. They run in this order and stop at the first that does not work. You get what each step gave and changed, and the screen at \
+the end. Every call you make takes the user seconds of waiting, so use this whenever you know more than the next step: the same \
+thing for every slide, row or page, or filling in a form and sending it off.",
             json!({ "type": "object", "required": ["steps"], "properties": { "steps": {
                 "type": "array", "minItems": 1, "maxItems": MAX_STEPS,
                 "items": { "type": "object", "required": ["tool"], "properties": {
@@ -273,6 +282,7 @@ tools with its arguments. They run in order and stop at the first that does not 
                     "for": { "type": "string", "description": "For wait: words to wait for." },
                     "app": { "type": "string", "description": "For answer." },
                     "button": { "type": "string", "description": "For answer." },
+                    "args": { "type": "object", "description": "For a tool with __ in its name: its arguments." },
                 } },
             } } }),
             false,
@@ -284,7 +294,7 @@ tools with its arguments. They run in order and stop at the first that does not 
             speaking: watch::channel(false).1,
             added: watch::Sender::default(),
         });
-        Self(Arc::new(Inner { hands: tokio::sync::Mutex::new(hands), boundary, job, tools, watch, trouble: Mutex::default(), speech }))
+        Self(Arc::new(Inner { hands: tokio::sync::Mutex::new(hands), boundary, job, tools, watch, trouble: Mutex::default(), told: Mutex::default(), speech }))
     }
 
     /// The user asks for something, and approves through `platform` where they
@@ -410,6 +420,16 @@ tools with its arguments. They run in order and stop at the first that does not 
         }
     }
 
+    /// What the brain was told of the screen may not have reached it, or it
+    /// begins anew.
+    pub fn forget_screen(&self) {
+        self.0.told.lock().unwrap_or_else(PoisonError::into_inner).forget();
+    }
+
+    fn tell(&self, outline: &str) -> String {
+        self.0.told.lock().unwrap_or_else(PoisonError::into_inner).tell(outline)
+    }
+
     async fn screen(&self, hands: &mut Hands, cancel: &CancellationToken) -> String {
         let (outline, private) = match hands.look_again(cancel).await {
             Ok(obs) => (obs.outline(), self.0.boundary.is_private(obs).then(|| withheld(obs))),
@@ -417,7 +437,10 @@ tools with its arguments. They run in order and stop at the first that does not 
         };
         match private {
             Some(w) => w,
-            None => self.leaving(&outline).await,
+            None => match self.0.boundary.conceal(&outline).await {
+                Ok(o) => self.tell(&o),
+                Err(_) => self.leaving(&outline).await,
+            },
         }
     }
 
@@ -472,6 +495,9 @@ tools with its arguments. They run in order and stop at the first that does not 
         };
         match name {
             LOOK => {
+                // Whoever asks may no longer have what it was told: the CLI
+                // drops old answers of tools.
+                self.forget_screen();
                 let seen = self.screen(&mut hands, &cancel).await;
                 self.expect_names(&hands);
                 return vec![ContentBlock::text(seen)];
@@ -506,10 +532,16 @@ tools with its arguments. They run in order and stop at the first that does not 
         let look = self.0.trouble.lock().unwrap_or_else(PoisonError::into_inner).note(acted.went, &what, &acted.text);
         let private = hands.observation().filter(|o| self.0.boundary.is_private(o)).map(withheld);
         let text = match private {
-            Some(w) => format!("{} {w}", acted.text.split("\n\nThe screen now:").next().unwrap_or_default().split(" It shows, with new ids:").next().unwrap_or_default()),
-            None => acted.text,
+            Some(w) => self.leaving(&format!("{} {w}", says_and_shows(&acted.text).0)).await,
+            None => {
+                let text = self.leaving(&acted.text).await;
+                match says_and_shows(&text) {
+                    (says, Some(outline)) => format!("{says}\n\n{}{UNTRUSTED_NOTE}", self.tell(outline)),
+                    (_, None) => text,
+                }
+            }
         };
-        let mut answer = vec![ContentBlock::text(self.leaving(&text).await)];
+        let mut answer = vec![ContentBlock::text(text)];
         if look && !cancel.is_cancelled() {
             tracing::info!(tool = name, went = ?acted.went, "looking into it");
             answer.extend(self.evidence(name, &mut hands, &cancel).await);
@@ -532,9 +564,11 @@ fn steps(args: &Value) -> Result<Vec<ToolCall>, String> {
         .map(|(i, step)| {
             let mut rest = step.as_object().cloned().unwrap_or_default();
             let name = rest.shift_remove("tool").and_then(|t| t.as_str().map(str::to_owned));
-            // Only the screen's tools: an app's own answer with something to
-            // read before going on.
-            let name = name.filter(|n| !n.is_empty() && !n.contains("__") && n != STEPS).ok_or(format!("Step {} names no tool that can be a step.", i + 1))?;
+            let name = name.filter(|n| !n.is_empty() && n != STEPS).ok_or(format!("Step {} names no tool that can be a step.", i + 1))?;
+            // An app's tool may have arguments of any name.
+            if name.contains("__") && let Some(Value::Object(args)) = rest.shift_remove("args") {
+                rest = args;
+            }
             Ok(ToolCall { id: format!("step{i}"), name, arguments: Value::Object(rest).to_string() })
         })
         .collect()
@@ -635,12 +669,15 @@ mod tests {
     }
 
     #[test]
-    fn steps_become_calls_and_only_of_the_screens_tools() {
+    fn steps_become_calls() {
         let ok = json!({ "steps": [{ "tool": "click", "target": "e5" }, { "tool": "type_text", "text": "hi" }] });
         let calls = steps(&ok).expect("two calls");
         assert_eq!((calls[0].name.as_str(), calls[0].arguments.as_str()), ("click", r#"{"target":"e5"}"#));
         assert_eq!((calls[1].name.as_str(), calls[1].arguments.as_str()), ("type_text", r#"{"text":"hi"}"#));
-        for bad in [json!({}), json!({ "steps": [] }), json!({ "steps": [{ "target": "e1" }] }), json!({ "steps": [{ "tool": "steps" }] }), json!({ "steps": [{ "tool": "mail__send" }] })] {
+        let app = json!({ "steps": [{ "tool": "web__read", "args": { "url": "https://a.example", "args": 1 } }, { "tool": "mail__list" }] });
+        let calls = steps(&app).expect("two calls");
+        assert_eq!((calls[0].arguments.as_str(), calls[1].arguments.as_str()), (r#"{"url":"https://a.example","args":1}"#, "{}"));
+        for bad in [json!({}), json!({ "steps": [] }), json!({ "steps": [{ "target": "e1" }] }), json!({ "steps": [{ "tool": "steps" }] })] {
             assert!(steps(&bad).is_err(), "{bad}");
         }
         assert!(steps(&json!({ "steps": vec![json!({ "tool": "press" }); MAX_STEPS + 1] })).is_err());

@@ -25,6 +25,7 @@ use crate::config::Config;
 use crate::doing::{Watch, aloud, still};
 use crate::judge::Judge;
 use crate::hands::{NAME, Served, Server};
+use crate::shorter::Shorter;
 
 /// How long a cancelled turn may take to end.
 const WIND_DOWN: Duration = Duration::from_secs(3);
@@ -121,7 +122,7 @@ struct Lost(String);
 const GIVEN_BACK: usize = 400;
 
 struct Parts {
-    brain: Copilot,
+    brain: Arc<Copilot>,
     hands: Server,
     _served: Served,
 }
@@ -143,6 +144,7 @@ pub struct Assistant {
     lost: Mutex<Option<Lost>>,
     /// Words of what the user says next that may be others.
     doubtful: Mutex<Vec<String>>,
+    shorter: Shorter,
 }
 
 type Turn = tokio::task::JoinHandle<Result<TurnEnd>>;
@@ -212,7 +214,7 @@ pub async fn prepare(config: &Config) -> Result<(Stack, Arc<Boundary>)> {
 impl Assistant {
     /// `boundary` is the one the stack's reviewer goes by.
     pub fn new(stack: Stack, config: Config, boundary: Arc<Boundary>) -> Self {
-        Self { stack, config, boundary, ui: Arc::new(CurrentUi(RwLock::default())), parts: tokio::sync::OnceCell::new(), watch: Arc::default(), cut_off: Mutex::default(), cuts: AtomicU64::new(0), running_out: tokio::sync::Mutex::default(), lost: Mutex::default(), doubtful: Mutex::default() }
+        Self { stack, config, boundary, ui: Arc::new(CurrentUi(RwLock::default())), parts: tokio::sync::OnceCell::new(), watch: Arc::default(), cut_off: Mutex::default(), cuts: AtomicU64::new(0), running_out: tokio::sync::Mutex::default(), lost: Mutex::default(), doubtful: Mutex::default(), shorter: Shorter::default() }
     }
 
     /// Has `watch` told what the hands do.
@@ -238,13 +240,13 @@ impl Assistant {
                 let _ = tokio::time::timeout(WIND_DOWN, turn).await;
             }
         }
-        tracing::info!(ms = start.elapsed().as_millis(), "warm");
+        tracing::info!(ms = start.elapsed().as_millis(), tokens = parts.brain.size(), "warm");
         Ok(())
     }
 
     /// The conversation's id, once there is one.
     pub fn session(&self) -> Option<String> {
-        self.parts.get().map(|p| p.brain.session())
+        self.shorter.before().or_else(|| self.parts.get().map(|p| p.brain.session()))
     }
 
     async fn parts(&self, platform: Arc<dyn Platform>) -> Result<&Parts> {
@@ -294,7 +296,14 @@ impl Assistant {
                     }
                     r => r?,
                 };
-                tracing::info!(model = %setup.model, session = %brain.session(), "ready");
+                if setup.resume.as_ref().is_none_or(|id| *id != brain.session()) {
+                    self.shorter.is_new();
+                }
+                tracing::info!(model = %setup.model, session = %brain.session(), tokens = brain.size(), "ready");
+                let brain = Arc::new(brain);
+                if Shorter::is_long(&brain) {
+                    self.shorter.recall(&brain, &self.boundary).await?;
+                }
                 Ok(Parts { brain, hands, _served: served })
             })
             .await
@@ -312,6 +321,10 @@ impl Assistant {
 
     async fn cancel(&self, brain: &Copilot, mut turn: Turn, said: &str) {
         brain.cancel();
+        // The CLI forgets that part, and what was on the screen with it.
+        if let Some(p) = self.parts.get() {
+            p.hands.forget_screen();
+        }
         let _ = tokio::time::timeout(WIND_DOWN, &mut turn).await;
         *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(Lost(said.to_owned()));
     }
@@ -348,18 +361,27 @@ impl Assistant {
         self.ui.set(job.ui.clone(), job.platform.clone());
         let spoken = matches!(job.request, Request::Spoken(_));
         let words = match job.request {
-            Request::Text(t) => t,
-            Request::Spoken(s) => tokio::select! {
-                t = s.transcript => t.unwrap_or_default(),
+            Request::Text(ref mut t) => std::mem::take(t),
+            Request::Spoken(ref mut s) => tokio::select! {
+                t = &mut s.transcript => t.unwrap_or_default(),
                 () = job.cancel.cancelled() => return Ok(Outcome::Stopped(StopReason::Cancelled)),
             },
         };
         if words.trim().is_empty() {
             return Ok(Outcome::Replied(String::new()));
         }
+        let mut said = String::new();
+        let r = self.work(&mut job, parts, spoken, words.clone(), &mut said).await;
+        self.shorter.went(&words, &said);
+        if matches!(r, Ok(Outcome::Done(_) | Outcome::Replied(_))) && self.running_out.lock().await.is_none() {
+            self.shorter.begin(&parts.brain, &self.boundary).await;
+        }
+        r
+    }
+
+    async fn work(&self, job: &mut Job, parts: &Parts, spoken: bool, words: String, said: &mut String) -> Result<Outcome> {
         let mut ended = parts.hands.begin(&words, job.platform.clone(), job.user_speaking.clone(), job.cancel.clone()).await;
         let mut next = words;
-        let mut said = String::new();
         let mut acted = false;
         let mut spoke = std::time::Instant::now();
         // What it is sent next is a word of ours, not the user's.
@@ -367,16 +389,22 @@ impl Assistant {
         let mut pressed = false;
         'turn: loop {
             self.make_way(&parts.brain).await;
+            let since = self.shorter.take(&parts.brain).await;
+            if since.is_some() {
+                parts.hands.forget_screen();
+            }
             let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner).take();
             let cut_off = self.cut_off.lock().unwrap_or_else(PoisonError::into_inner).take();
             let place = match parts.hands.blind().await {
                 Some(b) => Some(format!("Know before you begin that {b} Use those, and do not try the screen. If only the screen would do, say so.")),
                 None => job.platform.apps().frontmost().ok().map(|a| format!("In front on the Mac: {}", a.name)),
             };
-            let text = self.boundary.conceal(&message(&next, spoken && !std::mem::take(&mut ours), place.as_deref(), cut_off, lost, &self.doubts())).await;
+            let text = message(&next, spoken && !std::mem::take(&mut ours), place.as_deref(), cut_off, lost, &self.doubts());
+            let text = self.boundary.conceal(&format!("{}{text}", since.unwrap_or_default())).await;
             let text = text.map_err(|e| anyhow::anyhow!("what you said could not be checked for personal data: {e}"))?;
             let asked = std::time::Instant::now();
             let mut first = true;
+            self.shorter.heard("User", &text);
             let (mut events, turn) = parts.brain.prompt(text);
             let mut sentences = SentenceSplitter::new();
             // Words since the last action: while it talks, more from the
@@ -391,33 +419,38 @@ impl Assistant {
                     // What it said comes before what it did and how it ended.
                     biased;
                     () = job.cancel.cancelled() => {
-                        self.drop_turn(&parts.brain, turn, &said, working).await;
+                        self.drop_turn(&parts.brain, turn, said, working).await;
                         return Ok(Outcome::Stopped(StopReason::Cancelled));
                     }
                     Some(o) = ended.recv() => {
-                        self.drop_turn(&parts.brain, turn, &said, true).await;
+                        self.drop_turn(&parts.brain, turn, said, true).await;
                         return Ok(o);
                     }
                     Some(s) = job.steer.recv() => {
                         parts.hands.also(&s.text).await;
                         let more = self.boundary.conceal(&message(&s.text, spoken, None, None, None, &self.doubts())).await.map_err(|e| anyhow::anyhow!("{e}"))?;
                         if !talking && parts.brain.add(&more).await {
+                            self.shorter.heard("User", &more);
                             cuts = self.cuts.load(Ordering::Relaxed);
                             continue;
                         }
-                        self.drop_turn(&parts.brain, turn, &said, working).await;
+                        self.drop_turn(&parts.brain, turn, said, working).await;
                         next = s.text;
                         continue 'turn;
                     }
                     _ = tick.tick(), if talking && self.cuts.load(Ordering::Relaxed) != cuts => {
                         if talked_over.get_or_insert_with(std::time::Instant::now).elapsed() > LAST_WORDS {
                             tracing::info!("stopped while the user talks");
-                            self.mend(&parts.brain, turn, &said).await;
-                            return Ok(Outcome::Replied(said));
+                            self.mend(&parts.brain, turn, said).await;
+                            return Ok(Outcome::Replied(said.clone()));
                         }
                     }
                     e = events.recv() => match e {
                         Some(Event::Words(w)) => {
+                            if !talking {
+                                self.shorter.heard("You", "");
+                            }
+                            self.shorter.more(&w);
                             talking = true;
                             working = false;
                             if std::mem::take(&mut first) {
@@ -429,7 +462,7 @@ impl Assistant {
                             }
                             for s in sentences.push(&w) {
                                 spoke = std::time::Instant::now();
-                                self.say(&job.ui, &s, &mut said).await;
+                                self.say(&job.ui, &s, said).await;
                             }
                         }
                         Some(Event::Acting(tool, args)) => {
@@ -437,9 +470,10 @@ impl Assistant {
                             working = true;
                             acted = true;
                             tracing::debug!(%tool, "acting");
+                            self.shorter.heard("You used", &format!("{tool} {args}"));
                             if let Some(s) = sentences.finish() {
                                 spoke = std::time::Instant::now();
-                                self.say(&job.ui, &s, &mut said).await;
+                                self.say(&job.ui, &s, said).await;
                             }
                             // Told to say what it begins, a quick model often
                             // just begins, and the user hears nothing for as
@@ -451,7 +485,7 @@ impl Assistant {
                                 && let Some(s) = aloud(tool, &args, &next)
                             {
                                 spoke = std::time::Instant::now();
-                                self.say(&job.ui, &s, &mut said).await;
+                                self.say(&job.ui, &s, said).await;
                             } else if spoken
                                 && spoke.elapsed() > QUIET
                                 && self.cuts.load(Ordering::Relaxed) == cuts
@@ -461,19 +495,20 @@ impl Assistant {
                                 job.ui.say(s).await;
                             }
                         }
+                        Some(Event::Got(text)) => self.shorter.heard("It gave", &text),
                         None => break,
                     }
                 }
             }
             if let Some(s) = sentences.finish().filter(|_| self.cuts.load(Ordering::Relaxed) == cuts) {
-                self.say(&job.ui, &s, &mut said).await;
+                self.say(&job.ui, &s, said).await;
             }
             tracing::info!(ms = asked.elapsed().as_millis(), "answered");
             let end = turn.await??;
             // Reporting that something failed is not the end of it: it is to
             // find out why, once, unless it has asked the user.
             let undone = parts.hands.left_undone();
-            if let Some(why) = undone.filter(|_| !pressed && !asks_something(&said) && self.cuts.load(Ordering::Relaxed) == cuts)
+            if let Some(why) = undone.filter(|_| !pressed && !asks_something(said) && self.cuts.load(Ordering::Relaxed) == cuts)
                 && !matches!(end, TurnEnd::Cancelled | TurnEnd::Refusal)
             {
                 tracing::info!(%why, "not leaving it at that");
@@ -483,8 +518,8 @@ impl Assistant {
             return Ok(match end {
                 TurnEnd::Cancelled => Outcome::Stopped(StopReason::Cancelled),
                 TurnEnd::Refusal => Outcome::Stopped(StopReason::Model("it declined".into())),
-                _ if acted => Outcome::Done(said),
-                _ => Outcome::Replied(said),
+                _ if acted => Outcome::Done(said.clone()),
+                _ => Outcome::Replied(said.clone()),
             });
         }
     }

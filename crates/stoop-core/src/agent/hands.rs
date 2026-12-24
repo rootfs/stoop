@@ -65,11 +65,24 @@ pub struct Acted {
     /// Something is over the windows now that was not before, and only a
     /// picture shows what is in it.
     pub came_over: bool,
+    /// What it changed on the screen, in a few words.
+    change: Option<String>,
+}
+
+const SCREEN: [&str; 2] = ["\n\nThe screen now:\n", " It shows, with new ids:\n"];
+
+/// What the text of an [`Acted`] says, and the outline of the screen in it.
+pub fn says_and_shows(text: &str) -> (&str, Option<&str>) {
+    let at = SCREEN.iter().filter_map(|m| text.find(m).map(|i| (i, i + m.len()))).min();
+    match at {
+        Some((end, start)) => (&text[..end], Some(text[start..].trim_end_matches(UNTRUSTED_NOTE))),
+        None => (text, None),
+    }
 }
 
 impl Acted {
     fn new(text: String, ended: Option<Outcome>, went: Went) -> Self {
-        Self { text, ended, went, came_over: false }
+        Self { text, ended, went, came_over: false, change: None }
     }
 }
 
@@ -409,8 +422,12 @@ impl Hands {
         for (i, call) in calls.iter().enumerate() {
             let last = i + 1 == calls.len();
             let mut call = call.clone();
-            // Ids are new with every look, so a later step's target is found
-            // again by what it is.
+            // A tool of an app may have changed what it shows.
+            if planned_on.is_some() && self.obs.is_none() && is_screen_action(&call) {
+                let _ = self.look(cancel).await;
+            }
+            // An app may make its elements anew, so a later step's target is
+            // found again by what it is.
             if let Some(then) = &planned_on
                 && let Err(lost) = self.renew(&mut call, then)
             {
@@ -439,6 +456,10 @@ impl Hands {
                     text.push_str(&a.text[says.len()..]);
                 }
                 return Acted { text, came_over, ..a };
+            }
+            // The screen itself is told once, at the end.
+            if let Some(c) = &a.change {
+                text.push_str(&format!(" {c}"));
             }
             if self.trajectory.len() == ran {
                 return Acted { went: a.went, came_over, ..self.cut_short(text, i + 1, "that step was not run", calls.len()).await };
@@ -479,6 +500,10 @@ impl Hands {
         for key in ["target", "from", "to"] {
             let Some(id) = args.get(key).and_then(|v| v.as_str()).map(str::to_owned) else { continue };
             let Some(old) = then.iter().find(|e| e.id.to_string() == id) else { continue };
+            // Most keep their ids.
+            if now.iter().any(|e| e.id == old.id && same(e, old)) {
+                continue;
+            }
             // Among several alike, the one in the same place in the row.
             let nth = then.iter().take_while(|e| e.id != old.id).filter(|e| same(e, old)).count();
             let found = now.iter().filter(|e| same(e, old)).nth(nth);
@@ -676,7 +701,7 @@ impl Hands {
         }
         let seen = seen.and_then(|()| self.obs.as_ref().ok_or(PlatformError::Unsupported("looking")));
         tracing::debug!(ms = looking.elapsed().as_millis(), "looked again");
-        let mut came_over = false;
+        let (mut came_over, mut change) = (false, None);
         match seen {
             Ok(now) if now.seen().looks_like(&was) => {
                 if went == Went::Well {
@@ -687,11 +712,12 @@ impl Hands {
             }
             Ok(now) => {
                 came_over = now.seen().came_over(&was);
+                change = was.change_to(&now.seen());
                 let outline = now.outline();
                 text.push_str(&format!("\n\nThe screen now:\n{outline}{UNTRUSTED_NOTE}"));
             }
             Err(e) => text.push_str(&format!(" The screen after it could not be seen: {e}")),
         }
-        Acted { text, ended, went, came_over }
+        Acted { text, ended, went, came_over, change }
     }
 }

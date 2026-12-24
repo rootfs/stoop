@@ -15,4 +15,6 @@ pub mod hands;
 pub mod judge;
 pub mod level;
 pub mod path;
+pub mod shorter;
+pub mod told;
 pub mod ui;
