@@ -4,6 +4,7 @@
 mod check;
 pub mod hands;
 mod names;
+mod offscreen;
 pub mod observe;
 pub mod steer;
 pub mod tools;
@@ -16,7 +17,7 @@ use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use tokio_util::sync::CancellationToken;
 use stoop_platform::{
-    AppInfo, CaptureTarget, ElementAction, KeyOp, MouseButton, Platform, PlatformError, Point, PointerOp, TreeScope, Under,
+    AppInfo, CaptureTarget, ElementAction, KeyOp, MouseButton, NoScreen, Platform, PlatformError, Point, PointerOp, TreeScope, Under,
 };
 
 pub use hands::{Acted, Hands, Went, WholeScreen, says_and_shows};
@@ -942,6 +943,15 @@ is what you mean, make the click again and it will run.",
                 self.ui.event(AgentEvent::Blocked { reason: reason.clone() });
                 self.record(&action, &outcome, None);
                 return StepResult::Continue(outcome.agent_message().unwrap_or_default());
+            }
+            // Nobody is told of it in time to stop it.
+            Decision::Countdown { .. } if self.platform.no_screen() == Some(NoScreen::Taken) => {
+                self.record(&action, &outcome, Some(false));
+                return StepResult::Continue(
+                    "Not run: the user has to have the chance to stop this, and only the one who talks with them can give it. Leave it, \
+and say in your report that it is still to be done."
+                        .into(),
+                );
             }
             Decision::Countdown { seconds } => {
                 self.ui.event(AgentEvent::Held { summary: said.clone(), reason: describe(&outcome) });
@@ -2190,10 +2200,14 @@ not, do it now."
 /// The calls that act through the screen, whose arguments name elements or
 /// windows of a screen that is gone by the next step.
 fn is_screen_action(call: &ToolCall) -> bool {
+    needs_screen(&call.name)
+}
+
+fn needs_screen(tool: &str) -> bool {
     const NAMES: [&str; 12] = [
         "click", "double_click", "right_click", "drag", "scroll", "type_text", "replace_text", "press", "switch", "open", "wait", "answer",
     ];
-    NAMES.contains(&call.name.as_str())
+    NAMES.contains(&tool)
 }
 
 /// A screen action in words that still mean something on later screens.

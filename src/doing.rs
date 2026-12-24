@@ -1,6 +1,7 @@
 //! What a tool call does, in the few words a glance can take in.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
 
@@ -9,6 +10,8 @@ pub struct Watch {
     tell: Box<dyn Fn(String) + Send + Sync>,
     acting: AtomicBool,
     rest: AtomicBool,
+    /// What goes on beside the conversation.
+    beside: Mutex<String>,
 }
 
 impl std::fmt::Debug for Watch {
@@ -25,7 +28,14 @@ impl Default for Watch {
 
 impl Watch {
     pub fn telling(tell: impl Fn(String) + Send + Sync + 'static) -> Self {
-        Self { tell: Box::new(tell), acting: AtomicBool::new(false), rest: AtomicBool::new(false) }
+        Self { tell: Box::new(tell), acting: AtomicBool::new(false), rest: AtomicBool::new(false), beside: Mutex::default() }
+    }
+    pub(crate) fn beside(&self, what: String) {
+        *self.beside.lock().unwrap_or_else(PoisonError::into_inner) = what;
+    }
+    /// What helpers are at now. Empty if there are none.
+    pub fn at_work(&self) -> String {
+        self.beside.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
     /// The assistant may be using the mouse or keyboard right now.
     pub fn acting(&self) -> bool {
@@ -38,6 +48,10 @@ impl Watch {
     /// Whether they said so since this was last asked.
     pub fn take_rest(&self) -> bool {
         self.rest.swap(false, Ordering::Relaxed)
+    }
+    /// Something is read, beside whatever else is done.
+    pub(crate) fn reads(&self, what: String) {
+        (self.tell)(what);
     }
     pub(crate) fn begin(&self, what: String, acts: bool) -> Acting<'_> {
         (self.tell)(what);
@@ -97,6 +111,8 @@ pub fn describe(tool: &str, args: &Value, label: &dyn Fn(&str) -> Option<String>
         "click" => target().map_or("Clicking".into(), |l| format!("Clicking “{l}”")),
         "rest" => "Going to sleep".into(),
         "voice" => "Changing the voice".into(),
+        "helper" => text("name").map_or("Handing it over".into(), |n| format!("Handing over “{}”", short(n))),
+        "stop_helper" => "Stopping a helper".into(),
         "drag" => "Dragging".into(),
         "scroll" => "Scrolling".into(),
         "switch" => "Switching windows".into(),
@@ -129,8 +145,9 @@ pub fn describe(tool: &str, args: &Value, label: &dyn Fn(&str) -> Option<String>
 /// The same, to be spoken as work begins, in the language of what the user
 /// said. `None` where it has no words in that language.
 pub fn aloud(tool: &str, args: &Value, said: &str) -> Option<String> {
-    // It takes no time, and the new voice speaks for itself.
-    if tool == "voice" {
+    // These take no time. A new voice speaks for itself, and what is handed
+    // over the brain tells in its own words.
+    if matches!(tool, "voice" | "helper" | "stop_helper") {
         return None;
     }
     let han = said.chars().any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'));

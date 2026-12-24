@@ -7,7 +7,9 @@
 //!
 //! A line of SCRIPT is what is said before the assistant answers, with `/`
 //! where the speaker pauses. The next one is said once it has finished. OUT
-//! gets a line of JSON for each event. With the ID of a conversation it is
+//! gets a line of JSON for each event. A line `~ 60` says nothing for so many
+//! seconds, to hear what comes by itself. One that begins with `+5 ` is said five
+//! seconds after the one before, whatever goes on. With the ID of a conversation it is
 //! carried on. The microphone and the speaker are not used. It needs the
 //! permissions of the app, so run it from inside a bundle signed like it.
 #![allow(clippy::unwrap_used, clippy::print_stdout, missing_docs)]
@@ -188,11 +190,15 @@ async fn replay(script: String, out: std::fs::File, config: Config) -> anyhow::R
     let tts = stack.speech.speaking.clone();
     let mut lines = Vec::new();
     for l in script.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+        let (after, l) = match l.strip_prefix('+').and_then(|r| r.split_once(' ')) {
+            Some((secs, rest)) => (Some(Duration::from_secs(secs.parse()?)), rest),
+            None => (None, l),
+        };
         let mut parts = Vec::new();
-        for p in l.split('/') {
+        for p in l.split('/').filter(|_| !l.starts_with('~')) {
             parts.push(synth(&tts, p.trim()).await);
         }
-        lines.push((l.to_owned(), parts));
+        lines.push((l.to_owned(), parts, after));
     }
     let assistant = Arc::new(Assistant::new(stack.clone(), config, boundary));
     note(&log, "warming", Value::Null);
@@ -211,8 +217,14 @@ async fn replay(script: String, out: std::fs::File, config: Config) -> anyhow::R
     let (wire, cancel) = (Arc::new(Wire::default()), CancellationToken::new());
     let run = tokio::spawn(talk::run(stack, Arc::new(Virtual(wire.clone())), assistant.clone(), TalkOptions::default(), Some(tx), cancel.clone()));
     tokio::time::sleep(Duration::from_secs(3)).await;
-    for (text, parts) in lines {
+    let soon: Vec<Option<Duration>> = lines.iter().skip(1).map(|l| l.2).chain([None]).collect();
+    for ((text, parts, _), soon) in lines.into_iter().zip(soon) {
         note(&log, "says", json!(text));
+        if let Some(secs) = text.strip_prefix('~') {
+            tokio::time::sleep(Duration::from_secs(secs.trim().parse()?)).await;
+            note(&log, "over", Value::Null);
+            continue;
+        }
         for (i, p) in parts.iter().enumerate() {
             if i > 0 {
                 tokio::time::sleep(PAUSE).await;
@@ -224,6 +236,10 @@ async fn replay(script: String, out: std::fs::File, config: Config) -> anyhow::R
         note(&log, "said", Value::Null);
         // Done when it neither works, nor speaks, nor is about to.
         let since = Instant::now();
+        if let Some(t) = soon {
+            tokio::time::sleep(t).await;
+            continue;
+        }
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let (waiting, _) = wire.advance();

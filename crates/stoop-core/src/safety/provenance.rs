@@ -27,7 +27,7 @@ const MIN_TRACE: usize = 3;
 /// Memory bound for one task's observations, in characters.
 const DEFAULT_CAPACITY: usize = 4_000_000;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ProvenanceLedger {
     entries: VecDeque<Entry>,
     shingles: HashMap<u64, HashSet<u64>>, // shingle hash -> entry ids
@@ -36,7 +36,7 @@ pub struct ProvenanceLedger {
     capacity: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Entry {
     id: u64,
     origin: Origin,
@@ -84,12 +84,28 @@ impl ProvenanceLedger {
         *self = Self::with_capacity(cap);
     }
 
+    /// What is recorded from now on, for [`Self::take_in`].
+    pub fn mark(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Takes in what `other` recorded since `mark`.
+    pub fn take_in(&mut self, other: &Self, mark: u64) {
+        for e in other.entries.iter().filter(|e| e.id >= mark) {
+            self.keep(e.origin.clone(), e.text.clone(), e.hashes.clone());
+        }
+    }
+
     pub fn record(&mut self, origin: Origin, text: &str) {
         let text = normalise(text);
         if text.len() < MIN_TRACE {
             return;
         }
         let hashes = shingle_hashes(&text);
+        self.keep(origin, text, hashes);
+    }
+
+    fn keep(&mut self, origin: Origin, text: Vec<char>, hashes: Vec<u64>) {
         let id = self.next_id;
         self.next_id += 1;
         for h in &hashes {

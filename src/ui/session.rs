@@ -142,6 +142,9 @@ impl Session {
 
     /// Closes the microphone and stops whatever was going on.
     async fn hush(&mut self) {
+        if let Some(a) = &self.assistant {
+            a.stop_helpers();
+        }
         if let Some(mut t) = self.talking.take() {
             t.cancel.cancel();
             if tokio::time::timeout(WIND_DOWN, &mut t.run).await.is_err() {

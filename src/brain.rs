@@ -12,7 +12,7 @@
 //! - A message to a running turn joins it only when the reply being written
 //!   ends, so it suits work in progress, not speech.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -76,6 +76,8 @@ pub struct Foreign {
     pub what: String,
     /// It runs code or deletes, which a glance cannot judge.
     pub grave: bool,
+    /// It is a helper's, and the user does not know of it.
+    pub beside: bool,
 }
 
 /// Asked before a tool that is not this Mac's own runs.
@@ -120,6 +122,8 @@ fn given(all: Vec<ToolCallContent>) -> String {
     all.into_iter().filter_map(text).collect::<Vec<_>>().join("\n")
 }
 type Listeners = Arc<Mutex<Heard>>;
+/// The conversations of helpers.
+type Beside = Arc<Mutex<HashSet<SessionId>>>;
 
 /// Ends a turn's listening, unless a later turn is already listening.
 fn stop_listening(listeners: &Listeners, session: &SessionId, mine: &mpsc::UnboundedSender<Event>) {
@@ -131,6 +135,7 @@ fn stop_listening(listeners: &Listeners, session: &SessionId, mine: &mpsc::Unbou
 
 pub struct Copilot {
     cx: ConnectionTo<Agent>,
+    beside: Beside,
     setup: Setup,
     /// The conversation that goes on.
     session: Mutex<SessionId>,
@@ -145,7 +150,10 @@ impl std::fmt::Debug for Copilot {
 }
 
 fn process(s: &Setup) -> AcpAgentConfig {
-    let base = AcpAgentConfig::new(&s.command).args(["--acp", "--agent", &s.agent, "--disable-builtin-mcps", "--no-custom-instructions"])
+    let base = AcpAgentConfig::new(&s.command).args(["--acp", "--agent", &s.agent, "--no-custom-instructions"])
+        // GitHub's own server has the search of the web. The agent's
+        // definition names what is used of it.
+        .args(["--disable-mcp-server", "githubiq"])
         // They are about writing software, and a quick model wanders into them.
         .args(["--excluded-tools", "skill"])
         // This Mac's own tools have their own gate. The CLI knows whose a
@@ -181,7 +189,7 @@ fn foreign(call: &ToolCallUpdateFields) -> Option<Foreign> {
     let what = call.title.clone().filter(|t| !t.trim().is_empty())?;
     // An unknown kind is taken for the worst.
     let grave = !matches!(call.kind, Some(ToolKind::Read | ToolKind::Search | ToolKind::Fetch | ToolKind::Think | ToolKind::Other));
-    Some(Foreign { what, grave })
+    Some(Foreign { what, grave, beside: false })
 }
 
 impl Copilot {
@@ -191,6 +199,8 @@ impl Copilot {
         let stop = CancellationToken::new();
         let (ready_tx, ready_rx) = oneshot::channel();
         let hearing = heard.clone();
+        let beside = Beside::default();
+        let helpers = beside.clone();
         let client = agent_client_protocol::Client
             .v1()
             .name("stoop")
@@ -215,11 +225,12 @@ impl Copilot {
             .on_receive_request(
                 async move |r: RequestPermissionRequest, responder, _cx| {
                     let approve = approve.clone();
+                    let beside = helpers.lock().unwrap_or_else(PoisonError::into_inner).contains(&r.session_id);
                     // Answered on its own, since approval can take as long as
                     // a person does.
                     tokio::spawn(async move {
                         let allowed = match foreign(&r.tool_call.fields) {
-                            Some(f) => approve(f).await,
+                            Some(f) => approve(Foreign { beside, ..f }).await,
                             None => false,
                         };
                         let kind = if allowed { PermissionOptionKind::AllowOnce } else { PermissionOptionKind::RejectOnce };
@@ -255,7 +266,7 @@ impl Copilot {
             .await
             .context("Copilot CLI took too long to start")?
             .map_err(|_| anyhow!("Copilot CLI ended while starting; run `copilot` once to see why"))??;
-        Ok(Self { cx, setup: setup.clone(), session: Mutex::new(session), heard, _stop: stop.drop_guard() })
+        Ok(Self { cx, beside, setup: setup.clone(), session: Mutex::new(session), heard, _stop: stop.drop_guard() })
     }
 
     pub fn now(&self) -> SessionId {
@@ -280,6 +291,13 @@ impl Copilot {
         begin(&self.cx, &self.setup).await
     }
 
+    /// Begins one for a helper, who has hands of its own.
+    pub async fn beside(&self, hands: &Hands) -> Result<SessionId> {
+        let session = begin(&self.cx, &Setup { hands: hands.clone(), ..self.setup.clone() }).await?;
+        self.beside.lock().unwrap_or_else(PoisonError::into_inner).insert(session.clone());
+        Ok(session)
+    }
+
     /// Goes on in `session` from now on, and gives the one before.
     pub fn swap(&self, session: SessionId) -> SessionId {
         std::mem::replace(&mut *self.session.lock().unwrap_or_else(PoisonError::into_inner), session)
@@ -291,6 +309,7 @@ impl Copilot {
         heard.listeners.remove(&session);
         heard.tokens.remove(&session);
         heard.replayed.remove(&session);
+        self.beside.lock().unwrap_or_else(PoisonError::into_inner).remove(&session);
         let sent = self.cx.send_request(CloseSessionRequest::new(session));
         tokio::spawn(async move {
             if let Err(e) = sent.block_task().await {
@@ -323,7 +342,11 @@ impl Copilot {
     /// Adds the user's words to the running turn, for the model's next step.
     /// False if there is no turn to add them to.
     pub async fn add(&self, words: &str) -> bool {
-        let params = json!({ "sessionId": self.now(), "prompt": [{ "type": "text", "text": words }] });
+        self.add_in(&self.now(), words).await
+    }
+
+    pub async fn add_in(&self, session: &SessionId, words: &str) -> bool {
+        let params = json!({ "sessionId": session, "prompt": [{ "type": "text", "text": words }] });
         let Ok(m) = UntypedMessage::new("_session/steering", params) else { return false };
         match self.cx.send_request(m).block_task().await {
             Ok(r) => r["outcome"] == "injected",
