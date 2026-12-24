@@ -1,0 +1,82 @@
+# The Xcode project, made with `xcodegen` (brew install xcodegen).
+name: Stoop
+options:
+  bundleIdPrefix: app.stoop
+  deploymentTarget: { iOS: "18.0" }
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    # A free Apple account needs a name of its own here, and the same after
+    # "group." below it.
+    STOOP_ID: app.stoop.phone
+    STOOP_GROUP: group.app.stoop.phone
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Stoop:
+    type: application
+    platform: iOS
+    sources: [App, Shared, { path: ../DISCLAIMER.md, buildPhase: resources }]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(STOOP_ID)
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies: [{ target: Share }]
+    entitlements:
+      path: App/Stoop.entitlements
+      properties: { com.apple.security.application-groups: [$(STOOP_GROUP)] }
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        StoopGroup: $(STOOP_GROUP)
+        CFBundleURLTypes: [{ CFBundleURLName: pair, CFBundleURLSchemes: [stoop] }]
+        NSMicrophoneUsageDescription: Stoop listens while you ask. Your voice is turned into words on this iPhone.
+        NSSpeechRecognitionUsageDescription: Stoop turns what you say into words, on this iPhone.
+        NSLocalNetworkUsageDescription: Stoop talks to your own Mac, which does what you ask.
+        NSFaceIDUsageDescription: Stoop makes sure it is you who allows a risky step.
+        # Only the user's Mac is ever called, over TLS, and known by its own
+        # certificate, which is stricter than what this turns off.
+        NSAppTransportSecurity: { NSAllowsArbitraryLoads: true }
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+  Share:
+    type: app-extension
+    platform: iOS
+    sources: [Share, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(STOOP_ID).share
+    entitlements:
+      path: Share/Share.entitlements
+      properties: { com.apple.security.application-groups: [$(STOOP_GROUP)] }
+    info:
+      path: Share/Info.plist
+      properties:
+        CFBundleDisplayName: Ask Stoop
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        StoopGroup: $(STOOP_GROUP)
+        NSLocalNetworkUsageDescription: Stoop talks to your own Mac, which does what you ask.
+        NSFaceIDUsageDescription: Stoop makes sure it is you who allows a risky step.
+        NSAppTransportSecurity: { NSAllowsArbitraryLoads: true }
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareController
+          NSExtensionAttributes:
+            NSExtensionActivationRule: { NSExtensionActivationSupportsImageWithMaxCount: 1 }
+  # Without the app around them, they also run where Xcode cannot start it.
+  Tests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests, Shared, { path: ../DISCLAIMER.md, buildPhase: resources }]
+    settings: { base: { PRODUCT_BUNDLE_IDENTIFIER: $(STOOP_ID).tests, GENERATE_INFOPLIST_FILE: YES } }
+schemes:
+  Stoop:
+    build: { targets: { Stoop: all } }
+    test: { targets: [Tests] }

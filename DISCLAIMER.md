@@ -21,6 +21,7 @@ mouse or keyboard to stop it.
 
 - What you ask, text from your apps, and pictures of your screen are sent to GitHub Copilot, under your own account and
   its terms. Personal data is looked for and hidden first, but some can be missed.
+- The same goes for pictures you give it, also from your phone. Whoever can unlock a phone that you connected can use your Mac.
 - Copilot use counts against your plan and can cost you money. So can anything else you have it do.
 - Copilot CLI, the AI models and every other service it uses come from others, under their own terms. Keeping to those is up to you.
 - The microphone is open while Stoop is awake, and hears whoever is near. In many places the law asks for their consent.

@@ -1,0 +1,4 @@
+Stoop.xcodeproj/
+**/Info.plist
+*.entitlements
+build/

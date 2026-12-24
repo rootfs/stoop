@@ -18,6 +18,7 @@ pub mod judge;
 pub mod level;
 pub mod notice;
 pub mod path;
+pub mod phone;
 pub mod shorter;
 pub mod told;
 pub mod ui;
