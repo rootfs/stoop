@@ -20,13 +20,15 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock, HttpHeader, Implementation, InitializeRequest, LoadSessionRequest,
+    CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock, HttpHeader, ImageContent, Implementation, InitializeRequest, LoadSessionRequest,
     McpServer, McpServerHttp, NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
     SessionUpdate, StopReason, TextContent, ToolCallContent, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, UntypedMessage};
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::future::BoxFuture;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -327,10 +329,20 @@ impl Copilot {
         self.prompt_in(self.now(), text)
     }
 
+    /// With a picture beside it, a JPEG.
+    pub fn prompt_with(&self, text: String, picture: Option<Vec<u8>>) -> (mpsc::UnboundedReceiver<Event>, tokio::task::JoinHandle<Result<StopReason>>) {
+        let picture = picture.map(|p| ContentBlock::Image(ImageContent::new(BASE64.encode(p), "image/jpeg")));
+        self.send(self.now(), std::iter::once(ContentBlock::Text(TextContent::new(text))).chain(picture).collect())
+    }
+
     pub fn prompt_in(&self, session: SessionId, text: String) -> (mpsc::UnboundedReceiver<Event>, tokio::task::JoinHandle<Result<StopReason>>) {
+        self.send(session, vec![ContentBlock::Text(TextContent::new(text))])
+    }
+
+    fn send(&self, session: SessionId, parts: Vec<ContentBlock>) -> (mpsc::UnboundedReceiver<Event>, tokio::task::JoinHandle<Result<StopReason>>) {
         let (tx, rx) = mpsc::unbounded_channel();
         self.heard.lock().unwrap_or_else(PoisonError::into_inner).listeners.insert(session.clone(), tx.clone());
-        let req = PromptRequest::new(session.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
+        let req = PromptRequest::new(session.clone(), parts);
         let sent = self.cx.send_request(req);
         let heard = self.heard.clone();
         let turn = tokio::spawn(async move {

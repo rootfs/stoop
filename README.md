@@ -96,6 +96,8 @@ To remove it: `brew uninstall --cask stoop`, or with `--zap` to delete its setti
 - **Audio never leaves the Mac**, unless you set up a voice server elsewhere. Copilot gets text, and pictures of the app
   being worked on when it needs them. When something is not where it should be, it gets the whole screen, without private
   apps, notifications and web pages behind the front one, and with the personal data found in it blacked out.
+- **Ask about a picture**, such as a screenshot of your phone: `stoop ask --picture shot.png "When does it arrive?"`. The text in it is
+  read on your Mac and the personal data found is blacked out before Copilot sees it. Names, dates and amounts stay readable.
 - **Personal data is swapped for stand-ins** such as `[email-1]`, and put back only here. A model finds it and can miss some,
   so list apps and sites that must never be shown under `private`; mail, chat and password apps already are.
 - **Risky actions are checked.** Sending can be stopped by a word; paying needs your finger.

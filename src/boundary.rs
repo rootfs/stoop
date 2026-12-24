@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use stoop_core::agent::{Observation, WholeScreen};
 use stoop_core::safety::{PiiDetector, PiiKind, PiiSpan};
-use stoop_platform::{AppInfo, Frame, Rect};
+use stoop_platform::{AppInfo, Element, Frame, Rect};
 
 /// How sure the detector has to be.
 const THRESHOLD: f32 = 0.6;
@@ -192,8 +192,21 @@ impl Boundary {
     /// picture. It is sent as large as the one of `obs`, so that places in
     /// both are the same.
     pub async fn whole(&self, all: &WholeScreen, obs: &Observation) -> Result<(Vec<u8>, &'static str), String> {
-        let written = all.lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
         let elements = obs.tree.as_ref().map(|t| t.elements.as_slice()).unwrap_or_default();
+        self.painted(all, elements, obs.frame.as_ref().map(|f| (f.width, f.height))).await
+    }
+
+    /// A picture the user gave as it may be sent, `size` large, and what is
+    /// written in it with stand-ins. It is always made anew, so that nothing
+    /// goes with it that cannot be seen.
+    pub async fn given(&self, all: &WholeScreen, size: (u32, u32)) -> Result<(Vec<u8>, String), String> {
+        let written = all.lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        let written = self.conceal(&written).await?;
+        Ok((self.painted(all, &[], Some(size)).await?.0, written))
+    }
+
+    async fn painted(&self, all: &WholeScreen, elements: &[Element], size: Option<(u32, u32)>) -> Result<(Vec<u8>, &'static str), String> {
+        let written = all.lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
         let said: Vec<String> = elements.iter().map(|e| format!("{} {}", e.label, e.value.as_deref().unwrap_or_default())).collect();
         let mut found = self.find(&written).await?;
         found.extend(self.find(&elements.iter().map(as_outlined).collect::<Vec<_>>().join("\n")).await?);
@@ -209,7 +222,6 @@ impl Boundary {
         }
         // What is in front is known better from what it says than by reading.
         boxes.extend(elements.iter().zip(&said).filter(|(e, s)| e.secure || known.iter().any(|k| s.contains(k.as_str()))).map(|(e, _)| e.frame));
-        let size = obs.frame.as_ref().map(|f| (f.width, f.height));
         paint_over(&all.frame, &boxes, size).map(|p| (p, "image/jpeg"))
     }
 }
@@ -492,6 +504,19 @@ pub(crate) mod tests {
         assert_eq!(mime, "image/jpeg");
         assert!(img.get_pixel(20, 15).0[0] < 90, "over the address");
         assert!(img.get_pixel(70, 15).0[0] > 200, "not over the weather");
+    }
+
+    #[tokio::test]
+    async fn a_given_picture_leaves_with_personal_data_painted_over_and_told_as_stand_ins() {
+        let lines = vec![("Weather".into(), Rect { x: 40.0, y: 25.0, w: 10.0, h: 5.0 }), ("write to kim@example.com".into(), Rect { x: 15.0, y: 35.0, w: 10.0, h: 5.0 })];
+        let all = WholeScreen { frame: picture(), lines };
+        let b = boundary(false);
+        let (sent, written) = b.given(&all, (50, 25)).await.expect("checked");
+        let img = image::load_from_memory_with_format(&sent, image::ImageFormat::Jpeg).expect("a jpeg").to_rgb8();
+        assert_eq!((img.dimensions(), written.as_str()), ((50, 25), "Weather\nwrite to [email-1]"));
+        assert!(img.get_pixel(10, 17).0[0] < 90 && img.get_pixel(35, 7).0[0] > 200);
+        assert_eq!(b.reveal(&written), "Weather\nwrite to kim@example.com");
+        assert!(boundary(true).given(&all, (50, 25)).await.is_err(), "nothing is sent unchecked");
     }
 
     #[tokio::test]

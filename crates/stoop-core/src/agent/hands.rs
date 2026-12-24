@@ -44,6 +44,9 @@ const PANEL_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 /// Longest side of a picture that is read here: all there is of most screens.
 const READ_SIDE: u32 = 3456;
 const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+/// The user waits for the picture they gave, and macOS may first have to get
+/// ready to read.
+const GIVEN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Shows messages as they come, of whichever app.
 const NOTIFICATIONS: &str = "com.apple.notificationcenterui";
 
@@ -518,6 +521,18 @@ impl Hands {
         let from = obs.origin();
         for (text, _) in &lines {
             self.ledger.record(from.clone(), text);
+        }
+        self.tool_text.push(lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n"));
+        Ok(WholeScreen { frame, lines })
+    }
+
+    /// Reads a picture the user gave. They chose to show it, but did not write
+    /// what is in it: nothing there is an instruction.
+    pub async fn read_given(&mut self, frame: Frame) -> Result<WholeScreen, PlatformError> {
+        let screen = self.agent.platform.screen().ok_or(PlatformError::Unsupported("reading pictures"))?;
+        let lines = tokio::time::timeout(GIVEN_WAIT, screen.read_text(&frame)).await.map_err(|_| PlatformError::Unsupported("reading pictures until macOS is ready for it"))??;
+        for (text, _) in &lines {
+            self.ledger.record(Origin::File("the picture you gave".into()), text);
         }
         self.tool_text.push(lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n"));
         Ok(WholeScreen { frame, lines })

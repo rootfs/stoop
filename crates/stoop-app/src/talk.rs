@@ -44,7 +44,7 @@ use stoop_core::model::{
     RealtimeEvent, RealtimeModel, RealtimeSession, ResponseStatus, Transcribe, TurnDetector, Usage, Voice, Words,
 };
 use stoop_platform::{
-    AccessibilityTree, AppActions, Apps, Approval, Capabilities, DuplexAudio, InputSynth, KillSwitchTap, Permissions,
+    AccessibilityTree, AppActions, Apps, Approval, Capabilities, DuplexAudio, Frame, InputSynth, KillSwitchTap, Permissions,
     Platform, ScreenCapture, UserPresence,
 };
 use stoop_speech::{SpeechOutput, Strangers, Whose, VoiceControl, VoiceEvent, VoiceLoop, VoiceLoopConfig, VoiceRouter};
@@ -833,6 +833,8 @@ impl RealtimeModel for Listener {
 pub enum Request {
     Spoken(SpokenRequest),
     Text(String),
+    /// About a picture they give, such as a screenshot of their phone.
+    Pictured(String, Frame),
     /// The user said nothing: it is to tell what it has to tell.
     News,
 }

@@ -2604,6 +2604,18 @@ async fn the_whole_screen_leaves_out_what_is_or_may_be_private() {
 }
 
 #[tokio::test]
+async fn what_is_written_in_a_picture_the_user_gave_is_not_the_users_word() {
+    use crate::safety::{Attribution, Origin};
+    let r = rig_on(World::default(), vec![], Effect::Edit, true, mail_tree(vec![]));
+    let picture = r.agent.platform.screen().unwrap().capture(stoop_platform::CaptureTarget::FrontmostDisplay, 800).await.unwrap();
+    let mut h = Hands::new(r.agent).await;
+    h.begin("what does this say?");
+    let all = h.read_given(picture).await.unwrap();
+    assert_eq!(all.lines[0].0, "Record");
+    assert_eq!(h.source_of("Record"), Attribution::Origins(vec![Origin::File("the picture you gave".into())]));
+}
+
+#[tokio::test]
 async fn an_apps_tool_among_the_steps_gives_its_result_and_the_screen_goes_on() {
     let cancel = CancellationToken::new();
     let r = rig_on(World { actions: true, ..Default::default() }, vec![], Effect::Edit, true, mail_tree(vec![]));
