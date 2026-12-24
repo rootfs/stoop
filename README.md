@@ -13,6 +13,8 @@ A native macOS voice assistant: full-duplex speech, computer use and MCP, with C
 
 <p align="center"><img src="assets/demo.webp" width="720" alt="The Stoop panel: it listens, looks at the screen, answers a question about tomorrow's calendar, and asks before it sends or pays"></p>
 
+<p align="center"><b><a href="https://www.youtube.com/watch?v=MagUe_CCI-o">▶ Watch it work, on YouTube</a></b> (5 minutes): tasks from the OSWorld benchmark, in a virtual Mac, with both voices.</p>
+
 > [!WARNING]
 > **Stoop is a personal research project, not a product, and is not affiliated with or endorsed by any company.** It lets an
 > AI model use your Mac. It can make mistakes that cannot be undone, send what is on your screen to GitHub Copilot, and use up
@@ -60,23 +62,34 @@ No agent framework, no API keys, no second subscription: two open protocols,
 
 Apple silicon, macOS 14 or later, about 6 GB of free memory for speech.
 
-1. With [Homebrew](https://brew.sh), which brings [Copilot CLI](https://github.com/github/copilot-cli) along:
+**1. Install it** with [Homebrew](https://brew.sh), which brings [Copilot CLI](https://github.com/github/copilot-cli) along:
 
-   ```sh
-   brew install --cask rootfs/tap/stoop
-   ```
+```sh
+brew install --cask rootfs/tap/stoop
+```
 
-   If you have Copilot CLI from npm, Homebrew stops there: run `npm uninstall -g @github/copilot` first.
+Homebrew asks twice, whether you trust this source and whether to go on: press `y`.
 
-   Or get the `.dmg` from [Releases](https://github.com/rootfs/stoop/releases), drag Stoop to Applications, and install Copilot CLI yourself.
-2. Run `copilot`, and sign in with `/login`. It needs a Copilot plan.
-3. Open Stoop, read the notice, grant what it asks for, and press **⌥Space**. For a wake phrase, choose *Set Up “Hey Stoop”…* in its menu.
+<p align="center"><img src="assets/install/homebrew.webp" width="640" alt="Terminal: Homebrew asks whether to trust the source, installs Copilot CLI and then Stoop, and shows the risks and the next steps"></p>
 
-There is nothing else to install. The first start downloads the models that hear and speak (5.5 GB); until they are there,
-Stoop makes do with the plain voice and the dictation of macOS.
+If you have Copilot CLI from npm, Homebrew stops there: run `npm uninstall -g @github/copilot` first. Without Homebrew, get the `.dmg` from
+[Releases](https://github.com/rootfs/stoop/releases), drag Stoop to Applications, and install Copilot CLI yourself.
 
-Apple has not checked this app, so macOS stops its first start. If you trust it, allow it under System Settings → Privacy &
-Security → Open Anyway; if not, [build it yourself](#configure-and-build).
+**2. Sign in to Copilot:** run `copilot`, then `/login`. It needs a Copilot plan.
+
+**3. Open Stoop.** Apple has not checked this app, so macOS stops its first start. If you trust it, press *Done*, go to System Settings →
+Privacy & Security, scroll down to *Open Anyway*, and confirm with your password. If not, [build it yourself](#configure-and-build).
+
+<p align="center"><img src="assets/install/blocked.webp" width="300" alt="macOS: “Stoop” Not Opened. Buttons: Done, Move to Trash"> <img src="assets/install/open-anyway.webp" width="440" alt="Privacy & Security: “Stoop” was blocked to protect your Mac, with the button Open Anyway"></p>
+
+**4. Read the notice.** Until you accept it, Stoop downloads nothing, hears nothing and does nothing.
+
+<p align="center"><img src="assets/install/notice.webp" width="420" alt="Stoop is a research project. Use it at your own risk. The whole notice, with the buttons Quit and I Understand and Accept"></p>
+
+**5. Grant what it asks for, and press ⌥Space.** For a wake phrase, choose *Set Up “Hey Stoop”…* in its menu. The first start downloads the
+models that hear and speak (5.5 GB); until they are there, Stoop makes do with the plain voice and the dictation of macOS.
+
+To remove it: `brew uninstall --cask stoop`, or with `--zap` to delete its settings and models too.
 
 ## Private and safe
 
