@@ -103,6 +103,9 @@ pub struct Job {
     /// What the user says meanwhile.
     pub steer: SteerReceiver,
     pub cancel: CancellationToken,
+    /// It is cancelled because the user had not finished: the next request is
+    /// this one and what they went on to say.
+    pub went_on: Arc<AtomicBool>,
     /// Whether the user is speaking. What they are saying may change what
     /// they asked for, so nothing should be changed meanwhile.
     pub user_speaking: watch::Receiver<bool>,
@@ -228,6 +231,7 @@ pub(crate) struct TaskStart {
     pub id: u64,
     pub steer: SteerReceiver,
     pub cancel: CancellationToken,
+    pub went_on: Arc<AtomicBool>,
     /// Set once the task acts on the computer.
     pub acted: Arc<AtomicBool>,
 }
@@ -241,6 +245,7 @@ struct Running {
     instruction: String,
     steer: SteerSender,
     cancel: CancellationToken,
+    went_on: Arc<AtomicBool>,
     guidance: Vec<String>,
     /// The spoken turns it answers.
     turns: Vec<Turn>,
@@ -301,7 +306,7 @@ impl Conductor {
         self.next_id += 1;
         let (tx, rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let acted = Arc::new(AtomicBool::new(false));
+        let (acted, went_on) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         if !instruction.is_empty() {
             self.events.emit(TalkEvent::TaskStarted { task: id, instruction: instruction.clone() });
         }
@@ -310,12 +315,13 @@ impl Conductor {
             instruction,
             steer: tx,
             cancel: cancel.clone(),
+            went_on: went_on.clone(),
             guidance: Vec::new(),
             turns,
             acted: acted.clone(),
             heard: false,
         });
-        Some(TaskStart { id, steer: rx, cancel, acted })
+        Some(TaskStart { id, steer: rx, cancel, went_on, acted })
     }
 
     /// Whether the running task answers spoken turns and the user has
@@ -338,6 +344,7 @@ impl Conductor {
             return Vec::new();
         }
         let Some(r) = self.running.take() else { return Vec::new() };
+        r.went_on.store(true, Ordering::Release);
         r.cancel.cancel();
         if !r.instruction.is_empty() {
             self.events.emit(TalkEvent::TaskFinished { task: r.id, outcome: Outcome::Stopped(StopReason::Cancelled) });
@@ -1224,8 +1231,8 @@ fn launch(tasks: &Tasks, t: TaskStart, request: Request) {
     });
     let done = tasks.done.clone();
     let brain = tasks.brain.clone();
-    let TaskStart { id, steer, cancel, .. } = t;
-    let job = Job { request, steer, cancel, user_speaking: tasks.user_speaking.clone(), platform: tasks.platform.clone(), ui: ui.clone() };
+    let TaskStart { id, steer, cancel, went_on, .. } = t;
+    let job = Job { request, steer, cancel, went_on, user_speaking: tasks.user_speaking.clone(), platform: tasks.platform.clone(), ui: ui.clone() };
     tokio::spawn(async move {
         let outcome = brain.run(job).await;
         let (said, usage) = ui.take();
@@ -1277,6 +1284,7 @@ mod tests {
         let mut spoken = Spoken::default();
         spoken.guidance(2);
         assert!(spoken.stop(2, &mut c) && t.cancel.is_cancelled());
+        assert!(!t.went_on.load(Ordering::Relaxed), "they are done with it");
 
         // Said right after a request: that is not begun, though its words are in.
         let mut c = Conductor::new(Emitter(None));
@@ -1363,7 +1371,7 @@ mod tests {
 
         // Still unheard and still running: the next words supersede it too.
         let mut turns = c.supersede();
-        assert!(t2.cancel.is_cancelled());
+        assert!(t2.cancel.is_cancelled() && t2.went_on.load(Ordering::Relaxed));
         turns.push((3, clip(3)));
         let t3 = c.start(String::new(), turns).unwrap();
         let mut all = spoken.expect(t3.id, vec![1, 2, 3]);

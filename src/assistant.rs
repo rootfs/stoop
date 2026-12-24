@@ -419,7 +419,10 @@ impl Assistant {
                     // What it said comes before what it did and how it ended.
                     biased;
                     () = job.cancel.cancelled() => {
-                        self.drop_turn(&parts.brain, turn, said, working).await;
+                        // When they had not finished, it has hardly begun
+                        // to answer, and waiting for its end is lost.
+                        let now = working || job.went_on.load(Ordering::Acquire);
+                        self.drop_turn(&parts.brain, turn, said, now).await;
                         return Ok(Outcome::Stopped(StopReason::Cancelled));
                     }
                     Some(o) = ended.recv() => {
