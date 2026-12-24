@@ -1,10 +1,9 @@
 name: Release
 
-# Pushing a tag such as v0.1.0 builds the Mac app and publishes it. Started by
-# hand, it builds the same image and keeps it with the run, to try it out.
+# Builds the disk image on GitHub and keeps it with the run, to try it out.
+# Releases themselves are built with scripts/macos-dmg.sh on a clean Mac and
+# published by hand, so a tag starts nothing here.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -24,12 +23,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: The tag must be the version being built
-        if: github.ref_type == 'tag'
-        run: |
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          test "$GITHUB_REF_NAME" = "v$version" || { echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
 
       - run: rustup toolchain install stable --profile minimal --no-self-update --target aarch64-apple-darwin && rustup default stable
 
@@ -74,18 +67,3 @@ jobs:
           name: Stoop
           path: target/release-dmg/
           if-no-files-found: error
-
-  publish:
-    needs: [test, build]
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: Stoop
-          path: dist
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Stoop ${GITHUB_REF_NAME#v}" --generate-notes
