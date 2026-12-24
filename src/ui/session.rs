@@ -14,6 +14,7 @@ use stoop_app::stack::Stack;
 use stoop_app::talk::{self, TalkEvent, TalkOptions};
 use stoop_app::permissions;
 use stoop_app::wake::Doze;
+use stoop_app::whose::Follower;
 
 use stoop_core::safety::Checks;
 
@@ -86,6 +87,8 @@ struct Session {
     doze: Arc<Doze>,
     /// It is asleep, and at this time gives back what memory it can.
     idle: Option<tokio::time::Instant>,
+    /// Tells the user's voice from others.
+    follower: Option<Arc<Follower>>,
 }
 
 impl Session {
@@ -93,6 +96,13 @@ impl Session {
     async fn ready(&mut self) -> Result<(Stack, Arc<Assistant>)> {
         if self.made.is_none() {
             self.made = Some(prepare(&self.config).await.context("Stoop is not ready")?);
+            self.follower = match Follower::load().await {
+                Ok(l) => Some(Arc::new(l)),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "everyone is taken for the user");
+                    None
+                }
+            };
         }
         let (stack, boundary) = self.made.clone().context("nothing was made")?;
         let assistant = match &self.assistant {
@@ -134,7 +144,7 @@ impl Session {
             }
         });
         let cancel = CancellationToken::new();
-        let opts = TalkOptions { captions: true, voice: self.config.voice.clone(), style: self.config.voice_style.clone(), doze: Some(self.doze.clone()), ..TalkOptions::default() };
+        let opts = TalkOptions { captions: true, voice: self.config.voice.clone(), style: self.config.voice_style.clone(), doze: Some(self.doze.clone()), follower: self.follower.clone(), ..TalkOptions::default() };
         let run = tokio::spawn(talk::run(stack, audio, assistant, opts, Some(tx), cancel.clone()));
         self.talking = Some(Talking { run, cancel });
         Ok(())
@@ -254,6 +264,6 @@ impl Session {
 pub fn start(mut config: Config, watch: Arc<Watch>, levels: Arc<Levels>, out: UnboundedSender<Event>, commands: UnboundedReceiver<Command>) {
     config.resume = config.resume.or_else(config::last_conversation);
     let doze = Arc::new(Doze::new(config.wake_phrase.trim(), false));
-    let s = Session { config, watch, levels, out: Out(out), made: None, assistant: None, talking: None, doze, idle: None };
+    let s = Session { config, watch, levels, out: Out(out), made: None, assistant: None, talking: None, doze, idle: None, follower: None };
     tokio::spawn(s.run(commands));
 }

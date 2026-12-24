@@ -23,7 +23,7 @@ use stoop_platform::{AudioFormat, AudioFrame, DuplexAudio, PlaybackSink};
 use crate::SpeechError;
 use crate::judge::{Interruption, InterruptionJudge};
 use crate::resample::{StreamResampler, to_pcm16};
-use crate::turn::{TurnAction, TurnConfig, TurnEvent, TurnManager};
+use crate::turn::{TurnAction, TurnConfig, TurnEvent, TurnManager, Whose};
 use crate::vad::{VAD_FRAME_DURATION, VAD_SAMPLE_RATE, Vad, VadConfig, level_dbfs};
 use crate::voice::{SentenceSplitter, VoiceRouter, strip_tags, tone};
 
@@ -86,6 +86,12 @@ impl std::fmt::Debug for SpeechOutput {
     }
 }
 
+/// Tells the user from others by their voice, in 16 kHz speech. Called off the
+/// audio path. `wary`: a stranger was heard not long ago.
+pub trait Strangers: Send + Sync {
+    fn whose(&self, speech: &[f32], wary: bool) -> Whose;
+}
+
 /// Requests from the application while the loop runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceControl {
@@ -140,8 +146,12 @@ pub enum VoiceEvent {
     UserTurnEnded {
         reply: CancellationToken,
     },
-    /// What looked like a turn was too short and was dropped.
-    UserAudioDiscarded,
+    /// What looked like a turn was too short, or a stranger's, and was
+    /// dropped. `resumes`: it had cut off an announcement, which is said again
+    /// from its beginning before the others that wait.
+    UserAudioDiscarded { resumes: bool },
+    /// A stranger said this, and has paused.
+    Overheard(Vec<f32>),
     /// A turn-model answer, for calibration.
     EndOfTurnPrediction {
         probability: f32,
@@ -190,6 +200,10 @@ enum Msg {
         id: u64,
         verdict: Interruption,
     },
+    Weighed {
+        id: u64,
+        whose: Whose,
+    },
     Transcript {
         generation: u64,
         result: ModelResult<Transcript>,
@@ -216,6 +230,7 @@ pub struct VoiceLoop {
     control_tx: mpsc::UnboundedSender<VoiceControl>,
     control: mpsc::UnboundedReceiver<VoiceControl>,
     user_audio: bool,
+    strangers: Option<Arc<dyn Strangers>>,
 }
 
 impl std::fmt::Debug for VoiceLoop {
@@ -247,7 +262,15 @@ impl VoiceLoop {
             control_tx,
             control,
             user_audio: false,
+            strangers: None,
         }
+    }
+
+    /// Does not take strangers for the user.
+    #[must_use]
+    pub fn ignoring(mut self, strangers: Option<Arc<dyn Strangers>>) -> Self {
+        self.strangers = strangers;
+        self
     }
 
     /// Sends each user turn's audio as [`VoiceEvent::UserAudio`], for
@@ -304,6 +327,7 @@ impl VoiceLoop {
             .await?;
         let mut turn = self.config.turn.clone();
         turn.use_judge = self.judge.is_some();
+        turn.weigh_voices = self.strangers.is_some();
         turn.playback_rate = REALTIME_SAMPLE_RATE;
         let (msg_tx, mut msgs) = mpsc::unbounded_channel();
         let (judge, stt) = self.judge.map_or((None, None), |(j, s)| (Some(j), Some(s)));
@@ -321,6 +345,7 @@ impl VoiceLoop {
             msg_tx,
             detector: self.detector,
             judge,
+            strangers: self.strangers,
             stt,
             tts: match self.output {
                 SpeechOutput::Model => None,
@@ -347,10 +372,13 @@ impl VoiceLoop {
             captions: VecDeque::new(),
             uncaptioned: String::new(),
             says: VecDeque::new(),
+            saying: None,
+            cut_off: None,
             reviewing: false,
             respond: false,
             held_turn: false,
             user_audio: self.user_audio.then(Vec::new),
+            kept_from: Duration::ZERO,
             voiced: 0,
             told: 0,
             shown: 0,
@@ -608,6 +636,7 @@ struct Runner {
     msg_tx: mpsc::UnboundedSender<Msg>,
     detector: Arc<dyn TurnDetector>,
     judge: Option<Arc<dyn InterruptionJudge>>,
+    strangers: Option<Arc<dyn Strangers>>,
     stt: Option<Arc<dyn SpeechToText>>,
     tts: Option<Tts>,
     sink: Box<dyn PlaybackSink>,
@@ -642,6 +671,9 @@ struct Runner {
     /// Model-mode reply text not yet followed by audio.
     uncaptioned: String,
     says: VecDeque<String>,
+    /// The announcement being said, and the one that whoever talks now cut off.
+    saying: Option<String>,
+    cut_off: Option<String>,
     /// A user turn was handed to the application, which has not yet said
     /// whether the announcements still stand.
     reviewing: bool,
@@ -651,6 +683,8 @@ struct Runner {
     held_turn: bool,
     /// The current user turn's audio, when the application wants it.
     user_audio: Option<Vec<f32>>,
+    /// The stream time it begins at.
+    kept_from: Duration,
     /// How much of it there was when speech was last heard, and when it was
     /// last told of.
     voiced: usize,
@@ -810,6 +844,7 @@ impl Runner {
             tts.push_text(&text);
             tts.finish_text();
         }
+        self.saying = Some(text);
         Ok(())
     }
 
@@ -880,8 +915,15 @@ impl Runner {
     async fn execute(&mut self, action: TurnAction) -> Result<(), SpeechError> {
         tracing::debug!(?action, "turn");
         match action {
+            TurnAction::TrimUserAudio { to } => {
+                if let Some(kept) = &mut self.user_audio {
+                    kept.truncate(samples_at(to.saturating_sub(self.kept_from), VAD_SAMPLE_RATE) as usize);
+                    self.voiced = kept.len();
+                }
+            }
             TurnAction::BeginUserAudio { from } => {
                 self.user_rs.reset();
+                self.kept_from = from.saturating_sub(self.preroll);
                 let audio = self.ring.since(from.saturating_sub(self.preroll));
                 self.forwarding = true;
                 self.send_user_audio(&audio).await?;
@@ -897,6 +939,7 @@ impl Runner {
             }
             TurnAction::EndUserTurn => {
                 self.forwarding = false;
+                self.cut_off = None;
                 self.send(RealtimeCommand::Commit).await?;
                 // The session refuses a new response until the cancelled one
                 // reports done; the turn waits for it instead of being lost.
@@ -921,7 +964,11 @@ impl Runner {
             TurnAction::DiscardUserAudio => {
                 self.forwarding = false;
                 self.send(RealtimeCommand::ClearAudio).await?;
-                self.emit(VoiceEvent::UserAudioDiscarded);
+                let cut = self.cut_off.take();
+                self.emit(VoiceEvent::UserAudioDiscarded { resumes: cut.is_some() });
+                if let Some(text) = cut {
+                    self.says.push_front(text);
+                }
             }
             TurnAction::PredictEndOfTurn { id } => {
                 self.tell_pause();
@@ -956,6 +1003,14 @@ impl Runner {
                     let _ = tx.send(Msg::Verdict { id, verdict });
                 });
             }
+            TurnAction::Weigh { id, from, wary } => {
+                let (strangers, speech, tx) = (self.strangers.clone(), self.ring.since(from), self.msg_tx.clone());
+                tokio::task::spawn_blocking(move || {
+                    let whose = strangers.map_or(Whose::Unclear, |s| s.whose(&speech, wary));
+                    let _ = tx.send(Msg::Weighed { id, whose });
+                });
+            }
+            TurnAction::Overheard { from } => self.emit(VoiceEvent::Overheard(self.ring.since(from))),
             TurnAction::FlushPlayback => self.flush(),
             TurnAction::CancelReply => {
                 if !self.server_done && !self.cut_announcement {
@@ -1015,6 +1070,7 @@ impl Runner {
         }
         self.reply_cancel.cancel();
         self.cut_announcement = self.current.take() == Some(true);
+        self.cut_off = self.saying.take().filter(|_| self.cut_announcement);
         self.captions.clear();
         self.uncaptioned.clear();
     }
@@ -1065,6 +1121,7 @@ impl Runner {
                 }
             },
             Msg::Verdict { id, verdict } => self.feed(TurnEvent::Verdict { id, verdict }).await?,
+            Msg::Weighed { id, whose } => self.feed(TurnEvent::Weighed { id, whose }).await?,
             Msg::Transcript { generation, result } => {
                 if generation != self.stt_generation {
                     return Ok(());
@@ -1301,6 +1358,10 @@ mod tests {
         }
 
         fn start_with(output: SpeechOutput) -> Self {
+            Self::start_ignoring(output, None)
+        }
+
+        fn start_ignoring(output: SpeechOutput, strangers: Option<Arc<dyn Strangers>>) -> Self {
             let (mic, capture) = mpsc::unbounded_channel();
             let sink = Arc::new(Mutex::new(SinkState::default()));
             let audio = Arc::new(FakeAudio {
@@ -1319,7 +1380,8 @@ mod tests {
             let vad = Vad::with_classifier(config.vad.clone(), Box::new(Loudness(-45.0)));
             let voice = VoiceLoop::new(audio, session, Arc::new(Always(0.9)), output, config)
                 .with_vad(vad)
-                .with_user_audio(true);
+                .with_user_audio(true)
+                .ignoring(strangers);
             let control = voice.control();
             let (tx, events) = mpsc::unbounded_channel();
             let cancel = CancellationToken::new();
@@ -1336,16 +1398,20 @@ mod tests {
         }
 
         fn start_tts() -> Self {
+            Self::start_with(Self::tts())
+        }
+
+        fn tts() -> SpeechOutput {
             let voice = stoop_core::model::Voice {
                 model: "tts".into(),
                 voice: None,
                 language: "en".into(),
                 expressive_tags: false, style: String::new(), tone: String::new(),
             };
-            Self::start_with(SpeechOutput::Tts {
+            SpeechOutput::Tts {
                 tts: Arc::new(ToneTts),
                 router: VoiceRouter::new(voice),
-            })
+            }
         }
 
         async fn wait_pushed(&self, n: u64) {
@@ -1779,6 +1845,33 @@ mod tests {
             )),
             "{cmds:?}"
         );
+        rig.cancel.cancel();
+    }
+
+    struct Everyone;
+    impl Strangers for Everyone {
+        fn whose(&self, _: &[f32], _: bool) -> Whose {
+            Whose::Stranger
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_stranger_cut_off_is_said_again_and_in_its_place() {
+        let mut rig = Rig::start_ignoring(Rig::tts(), Some(Arc::new(Everyone)));
+        for s in ["One is first.", "Two is second."] {
+            rig.control.send(VoiceControl::Say(s.into())).unwrap();
+        }
+        rig.wait_pushed(12_000).await;
+        rig.sink.lock().unwrap().played = 6_000;
+        rig.say(&tone(1.6, 0.5, 48_000));
+        rig.wait_for(|e| matches!(e, VoiceEvent::Interrupted { announcement: true, .. })).await;
+        rig.wait_for(|e| matches!(e, VoiceEvent::UserAudioDiscarded { resumes: true })).await;
+        rig.say(&tone(0.4, 0.0, 48_000));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        rig.play_all();
+        rig.say(&tone(0.1, 0.0, 48_000));
+        let e = rig.wait_for(|e| matches!(e, VoiceEvent::Speaking { .. })).await;
+        assert!(matches!(&e, VoiceEvent::Speaking { text, .. } if text.starts_with("One")), "{e:?}");
         rig.cancel.cancel();
     }
 

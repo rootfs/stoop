@@ -56,6 +56,8 @@ pub struct State {
     /// shown.
     words: bool,
     pub heard: String,
+    /// What was in its place before the turn that goes on now.
+    heard_before: String,
     /// `heard` is final.
     pub settled: bool,
     pub said: Vec<Said>,
@@ -94,6 +96,7 @@ impl State {
             acted: false,
             words: false,
             heard: String::new(),
+            heard_before: String::new(),
             settled: true,
             said: Vec::new(),
             doing: String::new(),
@@ -216,7 +219,7 @@ impl State {
     pub fn take(&mut self, e: TalkEvent, now: Instant) {
         // Noise comes and goes, and keeps nobody awake.
         let noise = match &e {
-            TalkEvent::UserTurnStarted { .. } | TalkEvent::UserTurnEnded { .. } | TalkEvent::AssistantFinished { source: Speaker::Reply } => true,
+            TalkEvent::UserTurnStarted { .. } | TalkEvent::UserTurnEnded { .. } | TalkEvent::UserTurnDropped { .. } | TalkEvent::AssistantFinished { source: Speaker::Reply } => true,
             TalkEvent::UserPartial { text, .. } | TalkEvent::UserTranscript { text, .. } => text.trim().is_empty(),
             TalkEvent::TaskStarted { instruction, .. } => instruction.trim().is_empty(),
             TalkEvent::TaskFinished { task, .. } => self.task != Some(*task),
@@ -234,6 +237,7 @@ impl State {
             TalkEvent::UserTurnStarted { .. } => {
                 self.hearing = true;
                 self.words = false;
+                self.heard_before.clone_from(&self.heard);
                 self.settled = false;
             }
             TalkEvent::UserPartial { text, .. } if !self.settled && !text.trim().is_empty() => {
@@ -242,6 +246,10 @@ impl State {
             }
             TalkEvent::UserPartial { .. } => {}
             TalkEvent::UserTurnEnded { .. } => self.hearing = false,
+            TalkEvent::UserTurnDropped { .. } => {
+                (self.hearing, self.words, self.settled) = (false, false, true);
+                self.heard = std::mem::take(&mut self.heard_before);
+            }
             TalkEvent::UserTranscript { text, .. } => {
                 self.heard = text;
                 self.settled = true;
@@ -266,8 +274,11 @@ impl State {
             TalkEvent::TaskProgress { spoken: false, .. } => {}
             TalkEvent::AssistantSpeaking { text, .. } => {
                 self.speaking = true;
+                let again = self.said.last().is_some_and(|s| s.text.trim() == text.trim());
                 match self.said.iter_mut().find(|s| !s.spoken && s.text.trim() == text.trim()) {
                     Some(s) => s.spoken = true,
+                    // Said once more, after it was cut off by no one.
+                    None if again => {}
                     // An announcement of its own, such as "Stopped."
                     None => self.said.push(Said { text, spoken: true }),
                 }
@@ -431,6 +442,23 @@ mod tests {
         assert!(at(&mut s, 7).1.contains("⌥Space"), "after a conversation it goes sooner");
         assert!(at(&mut s, 11).0);
         assert!(!s.drowsy(None, start + Duration::from_secs(999)) && s.hint.is_empty(), "never");
+    }
+
+    #[test]
+    fn what_someone_else_says_leaves_no_trace() {
+        let mut s = after(vec![asked("tell me a story"), says("Once upon a time."), speaks("Once upon a time.")]);
+        let now = Instant::now();
+        for e in [
+            TalkEvent::UserTurnStarted { turn: 2 },
+            TalkEvent::UserPartial { turn: 2, text: "and now the weather".into() },
+            TalkEvent::Interrupted { heard_text: "Once".into(), source: Speaker::Task },
+        ] {
+            s.take(e, now);
+        }
+        assert_eq!(s.phase(), Phase::Hearing);
+        s.take(TalkEvent::UserTurnDropped { turn: 2 }, now);
+        s.take(speaks("Once upon a time."), now);
+        assert_eq!((s.phase(), s.heard.as_str(), s.said.len()), (Phase::Speaking, "tell me a story", 1));
     }
 
     #[test]

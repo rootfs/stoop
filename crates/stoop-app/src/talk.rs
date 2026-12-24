@@ -47,11 +47,12 @@ use stoop_platform::{
     AccessibilityTree, AppActions, Apps, Approval, Capabilities, DuplexAudio, InputSynth, KillSwitchTap, Permissions,
     Platform, ScreenCapture, UserPresence,
 };
-use stoop_speech::{SpeechOutput, VoiceControl, VoiceEvent, VoiceLoop, VoiceLoopConfig, VoiceRouter};
+use stoop_speech::{SpeechOutput, Strangers, Whose, VoiceControl, VoiceEvent, VoiceLoop, VoiceLoopConfig, VoiceRouter};
 use stoop_speech::voice::tone;
 
 use crate::stack::Stack;
-use crate::wake::Doze;
+use crate::wake::{Doze, named};
+use crate::whose::Follower;
 
 /// The manner of speaking. With it the voice varies half as much in pitch and
 /// loudness from one sentence to the next.
@@ -80,7 +81,22 @@ pub struct TalkOptions {
     /// Lets it doze: while it does, nothing is told or answered until the
     /// wake phrase is said ([`TalkEvent::Woken`]).
     pub doze: Option<Arc<Doze>>,
+    /// Listens to the voice that speaks first, and not to others, until it is
+    /// called by name. Without it, everyone is the user.
+    pub follower: Option<Arc<Follower>>,
 }
+
+/// What another person can call it by, to be listened to.
+const NAME: &str = "Stoop";
+
+/// Told to the brain when it was cut off by a word that proved to be someone
+/// else's.
+const GO_ON: &str = "(This is from the app. What cut in was said by someone else near the Mac, not by the user. Go on with your \
+last reply from where it was cut off, and do not mention this.)";
+/// Longer than the pause between two sentences.
+const BREATH: Duration = Duration::from_secs(1);
+/// How soon after a short word more has to be said for both to be of one voice.
+const SAME_BREATH: Duration = Duration::from_secs(3);
 
 /// Does what the user asks for, one request at a time. The conversation around
 /// it is here: turns, barge-in, spoken countdowns.
@@ -100,6 +116,8 @@ pub trait Brain: Send + Sync {
     fn has_news(&self) -> bool {
         false
     }
+    /// It was not the user, or nothing, that last cut in: it goes on.
+    fn not_interrupted(&self) {}
 }
 
 /// One request, with what it needs.
@@ -136,6 +154,7 @@ impl Default for TalkOptions {
             reviewer_enabled: Arc::new(AtomicBool::new(true)),
             captions: false,
             doze: None,
+            follower: None,
         }
     }
 }
@@ -181,6 +200,8 @@ pub enum TalkEvent {
     UserTurnStarted { turn: u64 },
     /// The user finished.
     UserTurnEnded { turn: u64 },
+    /// It was noise, or someone else.
+    UserTurnDropped { turn: u64 },
     /// What the user has said so far in `turn`, while they still talk; each
     /// replaces the last. Only with [`TalkOptions::captions`].
     UserPartial { turn: u64, text: String },
@@ -895,12 +916,31 @@ pub async fn run(
     // What the user has heard since they last spoke: whole sentences, and the
     // one that is playing.
     let (mut aloud, mut playing) = (String::new(), String::new());
+    // What of it came before the sentence that was cut off last.
+    let mut before_cut = String::new();
     // The last turn cut in on something, or came before it was answered.
     let mut can_stop = false;
     // The words so far, for captions.
     let mut partial: Option<tokio::task::JoinHandle<()>> = None;
     // The user cut the assistant off: what it had still to say is stale.
     let mut cut_off = false;
+    // The last turn, if it was too short to tell whose it was: when it ended,
+    // and whether it cut the assistant off.
+    let mut brief: Option<(std::time::Instant, bool)> = None;
+    // The sentence spoken last, and when it was over. More of the same comes
+    // after a breath, and who speaks in it cuts in as much as anyone.
+    let mut sentence = String::new();
+    let mut paused: Option<std::time::Instant> = None;
+    let mut cut_in_pause = false;
+    // Whose speech is playing.
+    let mut saying: Option<u64> = None;
+    let follower = opts.follower.take();
+    let forget = || {
+        if let Some(l) = &follower {
+            l.forget();
+        }
+    };
+    forget();
     // The latest of the conversation, as it was heard.
     let mut before = String::new();
     let doze = opts.doze.take();
@@ -910,6 +950,8 @@ pub async fn run(
     let (called_tx, mut called_rx) = mpsc::unbounded_channel::<Called>();
     let mut news = tokio::time::interval(NEWS_LOOK);
     let mut quiet_since = tokio::time::Instant::now();
+    // What a stranger said, with its sound.
+    let (other_tx, mut other_rx) = mpsc::unbounded_channel::<(String, Vec<f32>)>();
 
     'session: loop {
         let rt = Listener.connect(RealtimeConfig::default()).await.context("starting the voice session")?;
@@ -920,7 +962,8 @@ pub async fn run(
             SpeechOutput::Tts { tts: tts.clone(), router: router.clone() },
             opts.voice_loop.clone(),
         )
-        .with_user_audio(true);
+        .with_user_audio(true)
+        .ignoring(follower.clone().map(|l| l as Arc<dyn Strangers>));
         let control = voice_loop.control();
         let (vtx, mut vrx) = mpsc::unbounded_channel();
         let vcancel = cancel.child_token();
@@ -951,6 +994,12 @@ pub async fn run(
                         }
                         let _ = speaking_tx.send(true);
                         em.emit(TalkEvent::UserTurnStarted { turn });
+                        cut_in_pause = !cut_off && !voiced.is_empty() && paused.is_some_and(|t| t.elapsed() < BREATH);
+                        if cut_in_pause {
+                            cut_off = true;
+                            tasks.brain.interrupted(&aloud);
+                            em.emit(TalkEvent::Interrupted { heard_text: sentence.clone(), source: speaker(true) });
+                        }
                     }
                     VoiceEvent::UserAudio(x) if sleepy => {
                         // Nothing it could have said waits for this.
@@ -961,7 +1010,22 @@ pub async fn run(
                             let _ = called.send(Called { turn, text: transcript.await.unwrap_or_default().text, done: true });
                         });
                     }
+                    VoiceEvent::Overheard(x) => {
+                        tracing::info!(seconds = x.len() / 16_000, "someone else is talking");
+                        let (transcript, other) = (ears.begin(x.clone(), &before), other_tx.clone());
+                        tokio::spawn(async move {
+                            let _ = other.send((transcript.await.unwrap_or_default().text, x));
+                        });
+                    }
                     VoiceEvent::UserAudio(x) => {
+                        brief = None;
+                        if let Some(l) = follower.clone() {
+                            if l.whose(&x, false) == Whose::Unclear {
+                                brief = Some((std::time::Instant::now(), cut_off));
+                            }
+                            let x = x.clone();
+                            tokio::task::spawn_blocking(move || l.learn(&x));
+                        }
                         turns_tx.send_modify(|n| *n += 1);
                         let wav: Arc<[u8]> = stoop_models::stt::wav(&x).into();
                         let (heard, at) = (heard_tx.clone(), turn);
@@ -1037,9 +1101,34 @@ pub async fn run(
                             words
                         }));
                     }
-                    VoiceEvent::UserAudioDiscarded | VoiceEvent::UserTurnEnded { .. } if dozing() => {}
-                    VoiceEvent::UserAudioDiscarded => {
+                    VoiceEvent::UserAudioDiscarded { .. } | VoiceEvent::UserTurnEnded { .. } if dozing() => {}
+                    VoiceEvent::UserAudioDiscarded { resumes } => {
                         let _ = speaking_tx.send(false);
+                        for stale in [partial.take().map(|p| p.abort_handle()), early.take().map(|e| e.abort_handle())].into_iter().flatten() {
+                            stale.abort();
+                        }
+                        em.emit(TalkEvent::UserTurnDropped { turn });
+                        if std::mem::take(&mut cut_in_pause) {
+                            cut_off = false;
+                            tasks.brain.not_interrupted();
+                        }
+                        if resumes {
+                            tracing::info!("cut off by no one: going on");
+                            cut_off = false;
+                            aloud = std::mem::take(&mut before_cut);
+                            voiced.extend(saying);
+                            voiced.rotate_right(usize::from(saying.is_some()));
+                            tasks.brain.not_interrupted();
+                        } else if let Some((_, cut)) = brief.take_if(|b| b.0.elapsed() < SAME_BREATH)
+                            && !conductor.supersede().is_empty()
+                        {
+                            tracing::info!(cut, "the word before was not the user's either");
+                            let _ = control.send(VoiceControl::Unsay);
+                            voiced.clear();
+                            if cut && let Some(t) = conductor.start(String::new(), Vec::new()) {
+                                launch(&tasks, t, Request::Text(GO_ON.into()));
+                            }
+                        }
                     }
                     VoiceEvent::UserTurnEnded { .. } => {
                         let _ = speaking_tx.send(false);
@@ -1047,8 +1136,11 @@ pub async fn run(
                     }
                     VoiceEvent::Speaking { text, announcement } => {
                         if announcement && !std::mem::replace(&mut announcing, true) && let Some(task) = voiced.pop_front() {
+                            saying = Some(task);
                             let _ = conductor.heard_speech(task);
                         }
+                        sentence.clone_from(&text);
+                        paused = None;
                         recall(&mut before, &format!("Assistant: {text}"));
                         add(&mut aloud, &std::mem::replace(&mut playing, text.clone()));
                         em.emit(TalkEvent::AssistantSpeaking { text, source: speaker(announcement) });
@@ -1060,6 +1152,7 @@ pub async fn run(
                         cut_off = true;
                         playing.clear();
                         let earlier = std::mem::take(&mut aloud);
+                        before_cut.clone_from(&earlier);
                         let so_far = |last: &str| { let mut all = earlier.clone(); add(&mut all, last); all };
                         tasks.brain.interrupted(&so_far(&heard_text));
                         // Guessed from the time it took. Its sound tells.
@@ -1082,6 +1175,7 @@ pub async fn run(
                         if announcement && !std::mem::take(&mut announcing) {
                             voiced.pop_front();
                         }
+                        paused = announcement.then(std::time::Instant::now);
                         em.emit(TalkEvent::AssistantFinished { source: speaker(announcement) });
                     }
                     VoiceEvent::Error(e) => em.emit(TalkEvent::Error(e)),
@@ -1096,6 +1190,7 @@ pub async fn run(
                     let Some(rest) = (if c.done { d.called(&c.text) } else { d.called_so_far(&c.text) }) else { continue };
                     if d.dozing() {
                         d.set(false);
+                        forget();
                         tracing::info!("woken");
                         em.emit(TalkEvent::Woken);
                         if !c.done {
@@ -1118,6 +1213,26 @@ pub async fn run(
                         let (tx, transcript) = oneshot::channel();
                         let _ = tx.send(rest);
                         launch(&tasks, t, Request::Spoken(SpokenRequest { clips: Vec::new(), transcript }));
+                    }
+                }
+                Some((text, sound)) = other_rx.recv() => {
+                    let Some(rest) = named(NAME, &text) else { continue };
+                    tracing::info!("called by someone else, and listening to them now");
+                    if let Some(l) = &follower {
+                        l.follow(&sound);
+                    }
+                    em.emit(TalkEvent::Woken);
+                    if rest.is_empty() {
+                        continue;
+                    }
+                    turn += 1;
+                    recall(&mut before, &format!("User: {rest}"));
+                    em.emit(TalkEvent::UserTranscript { turn, text: rest.clone() });
+                    if conductor.steer(Steer::user(rest.clone())).is_none() {
+                        let _ = conductor.settle();
+                        if let Some(t) = conductor.start(rest.clone(), Vec::new()) {
+                            launch(&tasks, t, Request::Text(rest));
+                        }
                     }
                 }
                 Some((task, text)) = say_rx.recv() => {

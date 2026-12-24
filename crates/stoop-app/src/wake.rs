@@ -67,6 +67,11 @@ fn alike(meant: &str, said: &str) -> bool {
     }
 }
 
+/// What was said after `name`, if someone called it by that.
+pub fn named(name: &str, said: &str) -> Option<String> {
+    after(name, said)
+}
+
 fn after(phrase: &str, said: &str) -> Option<String> {
     let want: Vec<String> = phrase.split_whitespace().map(plain).filter(|w| !w.is_empty()).collect();
     if want.is_empty() {

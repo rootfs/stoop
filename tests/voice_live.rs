@@ -421,7 +421,15 @@ async fn a_spoken_conversation_that_can_be_cut_into_and_added_to() {
         ("task", "Type a shopping list into the document on my screen: apples, bread and cheese, one per line."),
         ("add", "Also add two bottles of milk."),
     ];
+    // Someone on television, who is not to be listened to.
+    let tv = [
+        ("tv1", "Good evening, and welcome back to the programme. Tonight we visit a small harbour town that has not changed in two hundred years."),
+        ("tv2", "The recipe is simple: two onions, some butter, and a great deal of patience. My grandmother made it every Sunday."),
+    ];
     let mut speech = std::collections::HashMap::new();
+    for (k, text) in tv {
+        speech.insert(k, synth(&tts, text, "serena").await.1);
+    }
     let mut rate = 0;
     for (k, text) in lines {
         let (r, pcm) = synth(&tts, text, "aiden").await;
@@ -447,7 +455,8 @@ async fn a_spoken_conversation_that_can_be_cut_into_and_added_to() {
         }
     });
     let doze = Arc::new(Doze::new("Hey Stoop", true));
-    let opts = TalkOptions { captions: true, doze: Some(doze.clone()), ..TalkOptions::default() };
+    let follower = Arc::new(stoop_app::whose::Follower::load().await.unwrap());
+    let opts = TalkOptions { captions: true, doze: Some(doze.clone()), follower: Some(follower), ..TalkOptions::default() };
     let cancel = CancellationToken::new();
     let run = tokio::spawn(talk::run(stack, Arc::new(Virtual(wire.clone())), assistant.clone(), opts, Some(etx), cancel.clone()));
     wait_for(&log, 0, 60, |e| matches!(e, TalkEvent::Ready)).await.expect("not ready");
@@ -487,11 +496,30 @@ async fn a_spoken_conversation_that_can_be_cut_into_and_added_to() {
 
     let from = log.lock().unwrap().len();
     wire.speak(&speech["story"]);
-    let (i, _, _) = wait_for(&log, from, 60, speaking).await.expect("no story");
+    wait_for(&log, from, 60, speaking).await.expect("no story");
     tokio::time::sleep(Duration::from_secs(4)).await;
+    // The television talks over the story, twice. It goes on.
+    let asked = |log: &Log, from: usize| log.lock().unwrap().iter().skip(from).filter(|(_, e)| matches!(e, TalkEvent::TaskStarted { .. } | TalkEvent::TaskSteered { .. })).count();
+    for k in ["tv1", "tv2"] {
+        let before = log.lock().unwrap().len();
+        let (_, end) = wire.speak(&speech[k]);
+        tokio::time::sleep(end.saturating_duration_since(Instant::now())).await;
+        let after = log.lock().unwrap().len();
+        // A sentence may take ten seconds.
+        wait_for(&log, after, 20, speaking).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let told = spoken_since(&log, after);
+        report.push(format!("{k} over the story: cut off {} times, then went on with {:?}",
+            log.lock().unwrap().iter().skip(before).filter(|(_, e)| matches!(e, TalkEvent::Interrupted { .. })).count(), told.chars().take(80).collect::<String>()));
+        report.push(format!("   {} requests taken back", asked(&log, before)));
+        assert!(!told.is_empty(), "the story ended with {k}");
+        let answered = ["good evening", "grandmother", "recipe", "harbour", "welcome"].into_iter().find(|w| told.to_lowercase().contains(w));
+        assert_eq!(answered, None, "{k} was answered: {told}");
+    }
     let flushes = wire.flushes.lock().unwrap().len();
+    let now = log.lock().unwrap().len();
     let (onset, end) = wire.speak(&speech["barge"]);
-    let (j, _, _) = wait_for(&log, i, 30, |e| matches!(e, TalkEvent::Interrupted { .. })).await.expect("no barge-in");
+    let (j, _, _) = wait_for(&log, now, 30, |e| matches!(e, TalkEvent::Interrupted { .. })).await.expect("no barge-in");
     let silent = wire.flushes.lock().unwrap().get(flushes).copied().expect("playback not flushed");
     let answers = |e: &TalkEvent| matches!(e, TalkEvent::AssistantSpeaking { text, .. } if text.to_lowercase().contains("eight") || text.contains('8'));
     let (a, spoke, _) = wait_for(&log, j, 60, answers).await.expect("no answer to the interruption");
@@ -529,6 +557,7 @@ async fn a_spoken_conversation_that_can_be_cut_into_and_added_to() {
     let (_, end) = wire.speak(&speech["task"]);
     let (i, spoke, _) = wait_for(&log, from, 60, speaking).await.expect("said nothing");
     wire.speak(&speech["add"]);
+    wire.speak(&speech["tv1"]);
     wait_for(&log, i, 90, |e| matches!(e, TalkEvent::TaskFinished { .. })).await.expect("task not finished");
     // What was added may be a task of its own.
     for _ in 0..80 {
@@ -538,6 +567,13 @@ async fn a_spoken_conversation_that_can_be_cut_into_and_added_to() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     wait_for(&log, i, 60, finished).await;
+    // Added on to a request that is over, it is a request of its own.
+    for _ in 0..60 {
+        if DOC.lock().unwrap().contains("milk") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     let doc = DOC.lock().unwrap().clone();
     report.push(format!("task: first audio {} ms, said {:?}, document {doc:?}", ms(spoke.saturating_duration_since(end)), spoken_since(&log, from)));
 
@@ -547,6 +583,7 @@ async fn a_spoken_conversation_that_can_be_cut_into_and_added_to() {
     for r in &report {
         println!("{r}");
     }
+    assert!(!doc.to_lowercase().contains("harbour"), "the television wrote {doc:?}");
     for w in ["apples", "bread", "cheese", "milk"] {
         assert!(doc.to_lowercase().contains(w), "{w} is missing from {doc:?}");
     }
