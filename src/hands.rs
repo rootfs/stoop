@@ -106,6 +106,9 @@ const THE_WHOLE: &str = "The whole screen as it is now, not only the app in fron
 its place in this picture: target {\"x\": …, \"y\": …}. Private apps, notifications and web pages behind the one in front are left \
 out.";
 
+const ONLY_PICTURED: &str = "This window does not say what is in it, so here is how it looks now. Go by the picture, also for whether \
+something changed, and act on places in it: target {\"x\": …, \"y\": …}.";
+
 /// Nobody is there to be asked or told.
 pub(crate) struct Nobody;
 
@@ -219,6 +222,8 @@ struct Inner {
     platform: Arc<dyn Platform>,
     reads: HashSet<String>,
     holds: Arc<watch::Sender<bool>>,
+    /// How often the CLI asked what tools there are.
+    asked: watch::Sender<u64>,
     boundary: Arc<Boundary>,
     job: Mutex<Job>,
     tools: Vec<Tool>,
@@ -259,7 +264,8 @@ fn steps_tool(hands: &Hands) -> Tool {
         "Do several things in one go: each step is one of the other tools with its arguments, those of apps and web__read \
 too. They run in this order and stop at the first that does not work. You get what each step gave and changed, and the screen at \
 the end. Every call you make takes the user seconds of waiting, so use this whenever you know more than the next step: the same \
-thing for every slide, row or page, or filling in a form and sending it off.",
+thing for every slide, row or page, or filling in a form and sending it off. Read something long in one call: each step that turns \
+a page (pagedown, or scroll) gives all that came into view, and it stops by itself at the end.",
         json!({ "type": "object", "required": ["steps"], "properties": { "steps": {
             "type": "array", "minItems": 1, "maxItems": MAX_STEPS,
             "items": { "type": "object", "required": ["tool"], "properties": {
@@ -434,7 +440,7 @@ added to its job.",
             speaking: watch::channel(false).1,
             added: watch::Sender::default(),
         });
-        Self(Arc::new(Inner { hands: tokio::sync::Mutex::new(hands), readers: Mutex::default(), platform, reads, holds, boundary, job, tools, watch, trouble: Mutex::default(), told: Mutex::default(), speech, crew }))
+        Self(Arc::new(Inner { hands: tokio::sync::Mutex::new(hands), readers: Mutex::default(), platform, reads, holds, asked: watch::Sender::new(0), boundary, job, tools, watch, trouble: Mutex::default(), told: Mutex::default(), speech, crew }))
     }
 
     /// The user asks for something, and approves through `platform` where they
@@ -549,7 +555,7 @@ added to its job.",
                 tracing::warn!(error = %e, "the tools are no longer served");
             }
         });
-        Ok(Served { at: brain::Hands { name: NAME.into(), url, token }, _stop: stop.drop_guard() })
+        Ok(Served { at: brain::Hands { name: NAME.into(), url, token, asked: self.0.asked.subscribe() }, _stop: stop.drop_guard() })
     }
 
     /// What `text`, read off this Mac, may tell the brain.
@@ -584,6 +590,29 @@ added to its job.",
         }
     }
 
+    /// A picture of the screen last looked at, if its outline says next to
+    /// nothing: the brain would have to ask for one anyway, and wait for it.
+    async fn what_words_do_not_tell(&self, hands: &mut Hands) -> Vec<ContentBlock> {
+        if !hands.observation().is_some_and(|o| o.tells_little() && !self.0.boundary.is_private(o)) {
+            return Vec::new();
+        }
+        match self.read_picture(hands).await {
+            Ok((bytes, mime)) => vec![ContentBlock::text(ONLY_PICTURED), ContentBlock::image(BASE64.encode(bytes), mime)],
+            Err(e) => {
+                tracing::debug!(error = %e, "no picture of what is not told");
+                Vec::new()
+            }
+        }
+    }
+
+    /// The picture last taken. What is written in it is read here, since the
+    /// app does not say it, and checked for personal data.
+    async fn read_picture(&self, hands: &mut Hands) -> Result<(Vec<u8>, &'static str), String> {
+        let all = hands.read_picture().await.map_err(|e| e.to_string())?;
+        let obs = hands.observation().ok_or("it could not be seen")?;
+        self.0.boundary.whole(&all, obs).await
+    }
+
     async fn picture(&self, hands: &mut Hands, cancel: &CancellationToken) -> Vec<ContentBlock> {
         let say = |t: String| vec![ContentBlock::text(t)];
         let obs = match hands.look(cancel).await {
@@ -593,7 +622,8 @@ added to its job.",
         if self.0.boundary.is_private(obs) {
             return say(withheld(obs));
         }
-        match self.0.boundary.picture(obs).await {
+        let picture = if obs.tells_little() { self.read_picture(hands).await } else { self.0.boundary.picture(obs).await };
+        match picture {
             Ok((bytes, mime)) => vec![ContentBlock::image(BASE64.encode(bytes), mime)],
             Err(e) => say(format!("No picture: {e}.")),
         }
@@ -685,7 +715,9 @@ added to its job.",
                 self.forget_screen();
                 let seen = self.screen(&mut hands, &cancel).await;
                 self.expect_names(&hands);
-                return vec![ContentBlock::text(seen)];
+                let mut answer = vec![ContentBlock::text(seen)];
+                answer.extend(self.what_words_do_not_tell(&mut hands).await);
+                return answer;
             }
             PICTURE => {
                 let stuck = self.0.trouble.lock().unwrap_or_else(PoisonError::into_inner).unseen > 0;
@@ -758,6 +790,8 @@ to them until they are done; what needs no screen can go on."
         } else if acted.came_over && !cancel.is_cancelled() {
             // Only a picture tells what is in it.
             answer.extend(self.whole_screen(&mut hands, &cancel).await);
+        } else if acted.went != Went::NotRun && !cancel.is_cancelled() {
+            answer.extend(self.what_words_do_not_tell(&mut hands).await);
         }
         answer
     }
@@ -808,6 +842,7 @@ impl ServerHandler for Server {
     }
 
     async fn list_tools(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
+        self.0.asked.send_modify(|n| *n += 1);
         Ok(ListToolsResult::with_all_items(self.0.tools.clone()))
     }
 
