@@ -48,6 +48,14 @@ struct World {
     in_field: Mutex<bool>,
     /// Opening this app's name brings it in front, with no window.
     opens_windowless: Option<AppInfo>,
+    /// Panels over the windows; those of `keys_bring_over` come a moment
+    /// after a key.
+    overlays: Arc<Mutex<Vec<AppWindow>>>,
+    keys_bring_over: Vec<AppWindow>,
+    /// What is under every point.
+    under: Option<Under>,
+    /// The windows left out of the last picture of all there is.
+    left_out: Mutex<Vec<u64>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -70,7 +78,7 @@ fn mail() -> AppInfo {
 }
 
 struct FakePlatform(Arc<World>);
-struct Screen;
+struct Screen(Arc<World>);
 struct Ax(Arc<World>);
 struct Input(Arc<World>);
 struct NoApps(Arc<World>);
@@ -108,7 +116,7 @@ impl Platform for FakePlatform {
         None
     }
     fn screen(&self) -> Option<Arc<dyn ScreenCapture>> {
-        (!self.0.phone).then(|| Arc::new(Screen) as Arc<dyn ScreenCapture>)
+        (!self.0.phone).then(|| Arc::new(Screen(self.0.clone())) as Arc<dyn ScreenCapture>)
     }
     fn accessibility(&self) -> Option<Arc<dyn AccessibilityTree>> {
         (!self.0.phone).then(|| Arc::new(Ax(self.0.clone())) as Arc<dyn AccessibilityTree>)
@@ -152,6 +160,14 @@ impl ScreenCapture for Screen {
     }
     async fn capture_apps(&self, t: CaptureTarget, side: u32, _: &[i32]) -> Result<Frame> {
         self.capture(t, side).await
+    }
+    async fn capture_except(&self, t: CaptureTarget, side: u32, leave_out: LeaveOut) -> Result<Frame> {
+        let over = self.0.overlays.lock().unwrap().clone();
+        *self.0.left_out.lock().unwrap() = over.iter().chain(&self.0.windows).filter(|w| leave_out(w)).map(|w| w.id).collect();
+        self.capture(t, side).await
+    }
+    async fn read_text(&self, _: &Frame) -> Result<Vec<(String, Rect)>> {
+        Ok(vec![("Record".into(), Rect { x: 10.0, y: 10.0, w: 20.0, h: 5.0 })])
     }
     async fn capture(&self, _: CaptureTarget, _: u32) -> Result<Frame> {
         Ok(Frame {
@@ -202,6 +218,12 @@ impl AccessibilityTree for Ax {
     async fn focus_context(&self) -> Result<FocusContext> {
         Ok(FocusContext::default())
     }
+    async fn under(&self, _: Point) -> Result<Option<Under>> {
+        match &self.0.under {
+            Some(u) if u.app.pid == 0 => Err(PlatformError::Refused("Stoop's own window is there".into())),
+            u => Ok(u.clone()),
+        }
+    }
 }
 
 #[async_trait]
@@ -215,6 +237,11 @@ impl InputSynth for Input {
     }
     async fn keys(&self, op: KeyOp) -> Result<()> {
         self.0.log(format!("keys {op:?}"));
+        let (over, new) = (self.0.overlays.clone(), self.0.keys_bring_over.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            over.lock().unwrap().extend(new);
+        });
         if let (Some(app), Ok(mut f)) = (&self.0.keys_bring_forward, self.0.front.lock()) {
             *f = Some(app.clone());
         }
@@ -233,6 +260,9 @@ impl Apps for NoApps {
     }
     fn app_at(&self, _: Point) -> Result<Option<AppInfo>> {
         Ok(self.0.window_owner.clone())
+    }
+    fn overlays(&self) -> Result<Vec<AppWindow>> {
+        Ok(self.0.overlays.lock().unwrap().clone())
     }
     fn windows(&self) -> Result<Vec<AppWindow>> {
         Ok(self.0.windows.clone())
@@ -875,7 +905,7 @@ async fn an_app_action_given_a_web_address_sends_its_input_to_that_site() {
     let sink = |input: &str| {
         let tool = Tool::AppAction { id: "editor.go".into(), input: Some(input.into()) };
         let c = call("editor__go", input);
-        r.agent.propose(&tool, &c, &Observation::default()).map(|(a, _)| (a.sink, a.stays_local))
+        r.agent.propose(&tool, &c, &Observation::default(), None).map(|(a, _)| (a.sink, a.stays_local))
     };
     assert_eq!(
         sink(r#"{"type":"url","url":"https://en.wikipedia.org/wiki/Waggle_dance"}"#),
@@ -2306,4 +2336,97 @@ async fn nothing_waits_for_an_approval_nobody_can_see() {
     let a = h.act(&call("web__fetch", r#"{"url":"https://shop.example/buy"}"#), &cancel).await;
     assert!(a.ended.is_none() && a.text.contains("in person") && a.text.contains("locked"), "{}", a.text);
     assert!(world.executed().is_empty());
+}
+
+fn panel(id: u64, app: AppInfo) -> AppWindow {
+    AppWindow { id, frame: Rect { x: 5.0, y: 5.0, w: 100.0, h: 40.0 }, ..app_window(app, "") }
+}
+
+fn shot() -> AppInfo {
+    AppInfo { name: "Screen Shot".into(), id: "com.example.shot".into(), pid: 70 }
+}
+
+#[tokio::test]
+async fn a_click_on_a_panel_over_the_windows_is_judged_by_what_is_in_the_panel() {
+    let cancel = CancellationToken::new();
+    let record = Under { app: shot(), role: "button".into(), label: "Record".into(), secure: false };
+    let own = Under { app: AppInfo { pid: 0, ..shot() }, ..record.clone() };
+    // What is under the point, whose window is, and the panel if nothing else tells.
+    for (under, window_owner, overlays, says) in [
+        (Some(record.clone()), Some(mail()), vec![], Some("click button \"Record\" in Screen Shot")),
+        (None, Some(mail()), vec![panel(9, shot())], Some("click a place in a panel, (10, 10), in Screen Shot")),
+        (Some(record), Some(shot()), vec![], None),
+        (Some(own), Some(mail()), vec![], None),
+    ] {
+        let world = World { under, window_owner, overlays: Arc::new(Mutex::new(overlays)), ..Default::default() };
+        let mut r = rig_on(world, vec![], Effect::Edit, true, mail_tree(vec![]));
+        let reviewed = Arc::new(ActionLog(Mutex::new(Vec::new())));
+        r.agent.gate = Arc::new(Gate::new(Policy::builtin(), Arc::new(NoPii), reviewed.clone(), GateConfig::default()));
+        let world = r.world.clone();
+        let mut h = Hands::new(r.agent).await;
+        h.begin("record the screen");
+        let a = h.act(&call("click", r#"{"target":{"x":10,"y":10}}"#), &cancel).await;
+        let reviewed = reviewed.0.lock().unwrap().clone();
+        match says {
+            Some(says) => {
+                assert!(reviewed.iter().any(|w| w.contains(says)), "{reviewed:?}");
+                assert!(!reviewed.iter().any(|w| w.contains("Send")), "that is under the panel: {reviewed:?}");
+                assert_eq!(world.executed(), ["pointer Click { at: Point { x: 10.0, y: 10.0 }, button: Left, count: 1 }"]);
+            }
+            None => assert!(a.text.starts_with("Not run: ") && world.executed().is_empty(), "{}", a.text),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_panel_that_comes_up_over_the_windows_is_told_and_a_private_one_is_not() {
+    let cancel = CancellationToken::new();
+    for private in [false, true] {
+        let world = World { keys_bring_over: vec![panel(9, shot())], ..Default::default() };
+        let mut h = Hands::new(rig_on(world, vec![], Effect::Edit, true, mail_tree(vec![])).agent).await;
+        h.keep_private(Arc::new(move |a| private && a.pid == shot().pid));
+        h.begin("record the screen");
+        let a = h.act(&call("press", r#"{"keys":["cmd","shift","5"]}"#), &cancel).await;
+        assert_eq!((a.came_over, a.went), (!private, if private { Went::Unseen } else { Went::Well }), "{}", a.text);
+        assert_eq!(a.text.contains("a panel of Screen Shot"), !private, "{}", a.text);
+        // It is still there, and no news.
+        h.begin("it is right there");
+        let a = h.act(&call("wait", r#"{"ms":1}"#), &cancel).await;
+        assert!(!a.came_over && a.text.contains("a panel of Screen Shot") != private, "{}", a.text);
+    }
+}
+
+#[tokio::test]
+async fn the_whole_screen_leaves_out_what_is_or_may_be_private() {
+    let cancel = CancellationToken::new();
+    let app = |name: &str, id: &str, pid| AppInfo { name: name.into(), id: id.into(), pid };
+    let chrome = app("Google Chrome", "com.google.Chrome", 7);
+    let world = World {
+        front: Mutex::new(Some(chrome.clone())),
+        windows: vec![
+            panel(1, chrome.clone()),
+            panel(2, chrome),
+            panel(3, app("Safari", "com.apple.Safari", 8)),
+            panel(4, app("Chat", "com.example.chat", 9)),
+            panel(5, app("Notes", "com.apple.Notes", 10)),
+        ],
+        overlays: Arc::new(Mutex::new(vec![panel(6, shot()), panel(7, app("Notification Center", "com.apple.notificationcenterui", 11))])),
+        ..Default::default()
+    };
+    let r = rig_on(world, vec![], Effect::Edit, true, mail_tree(vec![]));
+    let mut h = Hands::new(r.agent).await;
+    h.keep_private(Arc::new(|a| a.pid == 9));
+    h.look(&cancel).await.unwrap();
+    let all = h.whole_screen().await.unwrap();
+    assert_eq!(all.lines.len(), 1);
+    let left_out = |w: &World| {
+        let mut l = w.left_out.lock().unwrap().clone();
+        l.sort_unstable();
+        l
+    };
+    assert_eq!(left_out(&r.world), [2, 3, 4, 7], "pages behind the one in front could be anywhere");
+    // The page in front is itself one that is kept private.
+    h.withhold(Arc::new(|_| true));
+    h.whole_screen().await.unwrap();
+    assert_eq!(left_out(&r.world), [1, 2, 3, 4, 7]);
 }

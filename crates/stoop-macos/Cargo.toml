@@ -33,6 +33,7 @@ objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
 objc2-foundation = "0.3.2"
 objc2-screen-capture-kit = "0.3.2"
+objc2-vision = "0.3.2"
 png = "0.18.1"
 
 [lints]

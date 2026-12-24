@@ -90,6 +90,13 @@ impl Engine {
         Ok((found.0, self.say(found.1, manner)))
     }
 
+    /// Languages that whoever speaks is known to use, in English, such as
+    /// `Chinese`. A word or two alone may sound like any language; then these
+    /// are tried too, and those that were heard in longer speech.
+    pub fn expect_languages(&self, languages: impl IntoIterator<Item = impl Into<String>>) {
+        let _ = self.jobs.send(Job::Languages(languages.into_iter().map(Into::into).collect()));
+    }
+
     /// Frees the memory of the models, once what was asked for is done. They
     /// are loaded again when they are next needed, which takes about half a
     /// second; [`wake`](Self::wake) does so beforehand.

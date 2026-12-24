@@ -289,7 +289,22 @@ pub trait ScreenCapture: Send + Sync {
     async fn capture_apps(&self, _target: CaptureTarget, _max_side: u32, _pids: &[i32]) -> Result<Frame> {
         Err(PlatformError::Unsupported("capturing only some apps"))
     }
+    /// Like `capture`, without the windows `leave_out` picks. It is asked
+    /// about every window there is as the picture is taken.
+    async fn capture_except(&self, _target: CaptureTarget, _max_side: u32, _leave_out: LeaveOut) -> Result<Frame> {
+        Err(PlatformError::Unsupported("capturing all but some windows"))
+    }
+    /// The lines written in a picture, and where they are on the screen.
+    async fn read_text(&self, _frame: &Frame) -> Result<Vec<(String, Rect)>> {
+        Err(PlatformError::Unsupported("reading pictures"))
+    }
+    /// Gets ready to read pictures, in the background: the first one ever may
+    /// take a minute.
+    fn prepare_reading(&self) {}
 }
+
+/// Picks windows that are not to be in a picture.
+pub type LeaveOut = Arc<dyn Fn(&AppWindow) -> bool + Send + Sync>;
 
 // ---------------------------------------------------------------- accessibility
 
@@ -413,6 +428,15 @@ pub struct Keyboard {
     pub covered: bool,
 }
 
+/// What is drawn at a point of the screen, in whichever app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Under {
+    pub app: AppInfo,
+    pub role: String,
+    pub label: String,
+    pub secure: bool,
+}
+
 #[async_trait]
 pub trait AccessibilityTree: Send + Sync {
     /// The frontmost window's visible, actionable elements.
@@ -435,6 +459,10 @@ pub trait AccessibilityTree: Send + Sync {
     /// Where typed keys go now, seen from `element` if one is given. `None`
     /// when this platform or the app does not tell.
     async fn keyboard(&self, _element: Option<ElementId>) -> Result<Option<Keyboard>> {
+        Ok(None)
+    }
+    /// What a click at this point would land on. `None` if nothing tells.
+    async fn under(&self, _at: Point) -> Result<Option<Under>> {
         Ok(None)
     }
 }
@@ -494,6 +522,11 @@ pub trait Apps: Send + Sync {
     /// The apps' windows on screen, front to back, not counting this
     /// process's own.
     fn windows(&self) -> Result<Vec<AppWindow>> {
+        Ok(Vec::new())
+    }
+    /// What is over the windows and belongs to none of them, topmost first:
+    /// panels of the system and of apps in the background. Not the menu bar.
+    fn overlays(&self) -> Result<Vec<AppWindow>> {
         Ok(Vec::new())
     }
     /// Brings one running app (by process) to the front.

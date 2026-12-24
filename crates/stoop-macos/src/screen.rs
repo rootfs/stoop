@@ -17,10 +17,10 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCRunningApplication, SCScreenshotManager, SCShareableContent,
-    SCStreamConfiguration,
+    SCStreamConfiguration, SCWindow,
 };
 use stoop_platform::{
-    CaptureTarget, Display, Frame, Permission, PlatformError, Point, Rect, Result, ScreenCapture,
+    AppInfo, AppWindow, CaptureTarget, Display, Frame, LeaveOut, Permission, PlatformError, Point, Rect, Result, ScreenCapture,
 };
 
 use crate::ffi;
@@ -74,16 +74,36 @@ impl ScreenCapture for MacScreen {
     }
 
     async fn capture(&self, target: CaptureTarget, max_side: u32) -> Result<Frame> {
-        run_blocking("screen", move || capture_blocking(target, max_side, None)).await
+        run_blocking("screen", move || capture_blocking(target, max_side, Whose::Any)).await
     }
 
     async fn capture_apps(&self, target: CaptureTarget, max_side: u32, pids: &[i32]) -> Result<Frame> {
         let pids = pids.to_vec();
-        run_blocking("screen", move || capture_blocking(target, max_side, Some(pids))).await
+        run_blocking("screen", move || capture_blocking(target, max_side, Whose::Only(pids))).await
+    }
+
+    async fn capture_except(&self, target: CaptureTarget, max_side: u32, leave_out: LeaveOut) -> Result<Frame> {
+        run_blocking("screen", move || capture_blocking(target, max_side, Whose::Except(leave_out))).await
+    }
+
+    async fn read_text(&self, frame: &Frame) -> Result<Vec<(String, Rect)>> {
+        let frame = frame.clone();
+        run_blocking("reading", move || crate::reading::lines(&frame)).await
+    }
+
+    fn prepare_reading(&self) {
+        crate::reading::prepare();
     }
 }
 
-fn capture_blocking(target: CaptureTarget, max_side: u32, only: Option<Vec<i32>>) -> Result<Frame> {
+/// Whose windows are in a picture. This process's own never are.
+enum Whose {
+    Any,
+    Only(Vec<i32>),
+    Except(LeaveOut),
+}
+
+fn capture_blocking(target: CaptureTarget, max_side: u32, whose: Whose) -> Result<Frame> {
     if !CGPreflightScreenCaptureAccess() {
         return Err(PlatformError::PermissionMissing(
             Permission::ScreenRecording,
@@ -98,7 +118,7 @@ fn capture_blocking(target: CaptureTarget, max_side: u32, only: Option<Vec<i32>>
     let display = resolve_target(&displays, target, pointer, front_window)
         .ok_or_else(|| PlatformError::Refused(format!("no such display: {target:?}")))?;
     let (w, h) = output_size(display.frame.w, display.frame.h, display.scale, max_side);
-    let rgba = capture_display_rgba(display.id, w, h, only)?;
+    let rgba = capture_display_rgba(display.id, w, h, whose)?;
     let encoded = encode_png(&rgba, w, h)?;
     drop(rgba);
     Ok(Frame {
@@ -127,9 +147,8 @@ fn sck_error(err: *mut NSError, what: &str) -> PlatformError {
 }
 
 /// Captures display `display_id` at `w × h` pixels as tightly packed RGBA,
-/// excluding this process's own windows, or with only those of the processes
-/// in `only`.
-fn capture_display_rgba(display_id: u32, w: u32, h: u32, only: Option<Vec<i32>>) -> Result<Vec<u8>> {
+/// with the windows of `whose`.
+fn capture_display_rgba(display_id: u32, w: u32, h: u32, whose: Whose) -> Result<Vec<u8>> {
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>>>(1);
     let own_pid = std::process::id() as i32;
 
@@ -146,23 +165,30 @@ fn capture_display_rgba(display_id: u32, w: u32, h: u32, only: Option<Vec<i32>>)
                 // SAFETY: Property getter on a valid SCDisplay.
                 .find(|d| unsafe { d.displayID() } == display_id)
                 .ok_or_else(|| PlatformError::Os("display is not shareable".into()))?;
-            // SAFETY: Property getters on valid SCRunningApplications.
-            let named: Vec<Retained<SCRunningApplication>> = unsafe { content.applications() }
-                .iter()
-                .filter(|a| {
-                    let pid = unsafe { a.processID() };
-                    only.as_ref().map_or(pid == own_pid, |only| only.contains(&pid) && pid != own_pid)
-                })
-                .collect();
-            let named = NSArray::from_retained_slice(&named);
+            let apps_of = |wanted: &dyn Fn(i32) -> bool| {
+                // SAFETY: Property getters on valid SCRunningApplications.
+                let apps: Vec<Retained<SCRunningApplication>> =
+                    unsafe { content.applications().iter().filter(|a| wanted(a.processID())).collect() };
+                NSArray::from_retained_slice(&apps)
+            };
+            let new = SCContentFilter::alloc();
             // SAFETY: Designated initializers called on a fresh allocation
             // with valid display/application/window arrays.
             let filter = unsafe {
-                let new = SCContentFilter::alloc();
-                if only.is_some() {
-                    SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(new, &display, &named, &NSArray::new())
-                } else {
-                    SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(new, &display, &named, &NSArray::new())
+                match &whose {
+                    Whose::Any => {
+                        let own = apps_of(&|p| p == own_pid);
+                        SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(new, &display, &own, &NSArray::new())
+                    }
+                    Whose::Only(pids) => {
+                        let these = apps_of(&|p| pids.contains(&p) && p != own_pid);
+                        SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(new, &display, &these, &NSArray::new())
+                    }
+                    Whose::Except(leave_out) => {
+                        let out: Vec<Retained<SCWindow>> =
+                            content.windows().iter().filter(|w| told(w).is_some_and(|w| w.app.pid == own_pid || leave_out(&w))).collect();
+                        SCContentFilter::initWithDisplay_excludingWindows(new, &display, &NSArray::from_retained_slice(&out))
+                    }
                 }
             };
             // SAFETY: Plain property setters on a fresh configuration object;
@@ -204,6 +230,23 @@ fn capture_display_rgba(display_id: u32, w: u32, h: u32, only: Option<Vec<i32>>)
     // until it has been called.
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&on_content) };
     recv_until(&rx, CAPTURE_TIMEOUT, "screen capture")?
+}
+
+/// A window as the rest of the program knows it. None for the parts of the
+/// system that belong to no app, such as the wallpaper.
+fn told(w: &SCWindow) -> Option<AppWindow> {
+    // SAFETY: Property getters on a valid SCWindow and its owner.
+    unsafe {
+        let owner = w.owningApplication()?;
+        let app = AppInfo { name: owner.applicationName().to_string(), id: owner.bundleIdentifier().to_string(), pid: owner.processID() };
+        let f = w.frame();
+        Some(AppWindow {
+            id: u64::from(w.windowID()),
+            app,
+            title: w.title().map(|t| t.to_string()),
+            frame: Rect { x: f.origin.x, y: f.origin.y, w: f.size.width, h: f.size.height },
+        })
+    }
 }
 
 /// Encodes opaque RGBA pixels as an RGB PNG in memory.

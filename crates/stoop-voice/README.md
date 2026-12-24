@@ -38,7 +38,8 @@ println!("{:?}: {}", heard.language, heard.text);
 - **A voice with a manner.** Nine voices, each of which takes directions in plain words: "cheerful", "like a patient
   teacher", "whispering".
 - **Many languages.** It speaks Chinese, English, French, German, Italian, Japanese, Korean, Portuguese, Russian and Spanish,
-  and hears these and more. It tells them itself, also when they are mixed.
+  and hears these and more. It tells them itself, also when they are mixed. A word or two alone may sound like any language:
+  name those that are spoken with `expect_languages`, and it tries them too.
 - **Names it gets right.** Tell it what was said before, or which names may come up. In our test with rare names, errors in
   the letters went from 7 to 0.8 %; with the right names among 40 others, to 2.3 %.
 - **Words while they are said.** Hear all that was said so far again and again while somebody speaks. Each time it reads its

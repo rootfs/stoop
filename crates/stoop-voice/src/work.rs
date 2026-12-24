@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, Once, PoisonError, mpsc};
 use std::time::Instant;
 
 use qwen3_asr_mlx::Qwen3ASR;
@@ -23,6 +23,15 @@ const SPARE_MEMORY: usize = 512 << 20;
 /// So many frames of what was said before are enough to go on from.
 const LOOK_BACK: usize = 120;
 
+/// Less than this may be heard in a language nobody spoke.
+const A_FEW_WORDS: usize = 2 * HEARING_RATE as usize;
+/// This much tells the language well.
+const A_SENTENCE: usize = 3 * HEARING_RATE as usize;
+/// How much surer another language has to be.
+const SURER: f32 = 0.05;
+/// So many languages are tried.
+const LANGUAGES: usize = 3;
+
 pub struct Hear {
     pub sound: Vec<f32>,
     pub context: String,
@@ -36,6 +45,8 @@ pub struct Say {
 }
 
 pub enum Job {
+    /// Languages that somebody speaks.
+    Languages(Vec<String>),
     Hear(Hear),
     Say(Say),
     Rest,
@@ -98,6 +109,31 @@ struct Last {
     whole: bool,
 }
 
+/// Held while the models work.
+static BUSY: Mutex<()> = Mutex::new(());
+
+fn busy() -> MutexGuard<'static, ()> {
+    BUSY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A program that exits takes MLX apart while this thread may be in the middle
+/// of a word, and crashes. So at the exit it ends its step, and starts no other.
+#[allow(unsafe_code)]
+fn halt_at_exit() {
+    extern "C" fn halt() {
+        std::mem::forget(busy());
+    }
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+    }
+    static ONCE: Once = Once::new();
+    // What is set up last is taken apart first: the models are loaded by now.
+    ONCE.call_once(|| {
+        // SAFETY: `halt` is a function of the program itself and does not unwind.
+        let _ = unsafe { atexit(halt) };
+    });
+}
+
 pub struct Worker {
     /// `None` while they rest.
     models: Option<Models>,
@@ -105,9 +141,34 @@ pub struct Worker {
     before: Before,
     last: Option<Last>,
     waiting: VecDeque<Say>,
+    spoken: Spoken,
 }
 
-fn hear(ears: &mut Qwen3ASR, before: &mut Before, h: &Hear) -> Result<Heard> {
+/// The languages somebody speaks, the latest last.
+#[derive(Default)]
+struct Spoken(Vec<String>);
+
+impl Spoken {
+    fn add(&mut self, language: &str) {
+        self.0.retain(|l| l != language);
+        self.0.push(language.to_owned());
+        if self.0.len() > LANGUAGES {
+            self.0.remove(0);
+        }
+    }
+
+    /// Those to try if `language` was heard in so much sound: a word or two
+    /// may sound like any language, and seldom are in a new one.
+    fn instead_of(&self, language: &str, samples: usize) -> &[String] {
+        if samples < A_FEW_WORDS && !self.0.iter().any(|l| l == language) { &self.0 } else { &[] }
+    }
+}
+
+fn sure(h: &qwen3_asr_mlx::Heard) -> f32 {
+    h.words.iter().map(|w| w.sure).sum::<f32>() / h.words.len().max(1) as f32
+}
+
+fn hear(ears: &mut Qwen3ASR, before: &mut Before, spoken: &mut Spoken, h: &Hear) -> Result<Heard> {
     // More of the same begins with the same sound.
     let start = &h.sound[..SHORTEST];
     let guess = if before.start == start { std::mem::take(&mut before.tokens) } else { Vec::new() };
@@ -117,6 +178,19 @@ fn hear(ears: &mut Qwen3ASR, before: &mut Before, h: &Hear) -> Result<Heard> {
     if heard.text.is_empty() && !h.context.is_empty() {
         heard = ears.hear(&h.sound, "", None, &[]).map_err(failed)?;
     }
+    if let Some(language) = heard.language.clone().filter(|_| !heard.text.is_empty()) {
+        let mut least = sure(&heard) + SURER;
+        for l in spoken.instead_of(&language, h.sound.len()) {
+            let again = ears.hear(&h.sound, &h.context, Some(l), &[]).map_err(failed)?;
+            if sure(&again) > least {
+                least = sure(&again);
+                heard = again;
+            }
+        }
+        if h.sound.len() >= A_SENTENCE {
+            spoken.add(&language);
+        }
+    }
     *before = Before { start: start.to_vec(), tokens: heard.tokens };
     let words = heard.words.into_iter().map(|w| Word { text: w.text, sure: w.sure }).collect();
     Ok(Heard { text: heard.text, language: heard.language, words })
@@ -124,7 +198,7 @@ fn hear(ears: &mut Qwen3ASR, before: &mut Before, h: &Hear) -> Result<Heard> {
 
 impl Worker {
     pub fn new(models: Models, hearing: PathBuf, speaking: PathBuf) -> Self {
-        Self { models: Some(models), folders: (hearing, speaking), before: Before::default(), last: None, waiting: VecDeque::new() }
+        Self { models: Some(models), folders: (hearing, speaking), before: Before::default(), last: None, waiting: VecDeque::new(), spoken: Spoken::default() }
     }
 
     fn models(&mut self) -> Result<&mut Models> {
@@ -143,12 +217,13 @@ impl Worker {
                 let _ = h.answer.send(Ok(Heard::default()));
             }
             Job::Hear(h) => {
-                let mut before = std::mem::take(&mut self.before);
-                let heard = self.models().and_then(|m| hear(&mut m.ears, &mut before, &h));
-                self.before = before;
+                let (mut before, mut spoken) = (std::mem::take(&mut self.before), std::mem::take(&mut self.spoken));
+                let heard = self.models().and_then(|m| hear(&mut m.ears, &mut before, &mut spoken, &h));
+                (self.before, self.spoken) = (before, spoken);
                 let _ = h.answer.send(heard);
             }
             Job::Say(say) => self.waiting.push_back(say),
+            Job::Languages(l) => l.iter().for_each(|l| self.spoken.add(l)),
             Job::Rest if self.waiting.is_empty() => {
                 self.models = None;
                 mlx_rs_core::memory::clear_cache();
@@ -165,12 +240,15 @@ impl Worker {
 
     /// Works until nobody has a job for it any more.
     pub fn work(mut self, todo: &mpsc::Receiver<Job>) {
+        halt_at_exit();
         loop {
             if self.waiting.is_empty() {
                 let Ok(job) = todo.recv() else { return };
+                let _busy = busy();
                 self.take(job);
             }
             while let Ok(job) = todo.try_recv() {
+                let _busy = busy();
                 self.take(job);
             }
             let Some(say) = self.waiting.pop_front() else { continue };
@@ -220,16 +298,20 @@ impl Worker {
     /// Everything that was said, and whether it was said to the end.
     fn speak(&mut self, models: &mut Models, say: &Say, voice: &str, past: &Said, todo: &mpsc::Receiver<Job>) -> Result<(Said, bool)> {
         let Models { ears, mouth } = models;
+        let mut turn = busy();
         let mut speech = mouth.speak(&say.text, manner(&say.manner, voice), past).map_err(failed)?;
         for &frames in PIECES.iter().chain(PIECES.last().into_iter().cycle()) {
+            drop(turn);
+            turn = busy();
             while let Ok(job) = todo.try_recv() {
                 match job {
                     Job::Hear(h) if h.answer.is_closed() || h.sound.len() < SHORTEST => self.take(Job::Hear(h)),
                     Job::Hear(h) => {
-                        let heard = hear(ears, &mut self.before, &h);
+                        let heard = hear(ears, &mut self.before, &mut self.spoken, &h);
                         let _ = h.answer.send(heard);
                     }
                     Job::Say(say) => self.waiting.push_back(say),
+                    Job::Languages(l) => l.iter().for_each(|l| self.spoken.add(l)),
                     // It is awake, and has no time to rest.
                     Job::Rest | Job::Wake => {}
                 }
@@ -246,7 +328,17 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::voice;
+    use super::{A_FEW_WORDS, A_SENTENCE, Spoken, voice};
+
+    #[test]
+    fn a_word_or_two_is_tried_in_the_languages_somebody_speaks() {
+        let mut s = Spoken::default();
+        assert!(s.instead_of("Dutch", 9_000).is_empty(), "nothing to go by");
+        ["English", "Chinese", "German", "English", "French"].iter().for_each(|l| s.add(l));
+        assert_eq!(s.instead_of("Dutch", 9_000), ["German", "English", "French"]);
+        assert!(s.instead_of("English", 9_000).is_empty());
+        assert!(s.instead_of("Dutch", A_FEW_WORDS).is_empty() && s.instead_of("Dutch", A_SENTENCE).is_empty());
+    }
 
     #[test]
     fn unknown_voices_are_left_out() {
