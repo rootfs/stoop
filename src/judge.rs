@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use stoop_core::safety::{AlignmentReviewer, GuardError, GuardResult, ReviewRequest, ReviewVerdict};
+use stoop_core::safety::{AlignmentReviewer, GuardError, GuardResult, ListRequest, ReviewRequest, ReviewVerdict};
 use stoop_models::CascadeReviewer;
-use stoop_models::review::{PolicyReviewer, REVIEW_POLICY, parse_verdict};
+use stoop_models::review::{PolicyReviewer, REVIEW_POLICY, list_policy, parse_cleared, parse_verdict};
 
 use crate::aside::{Aside, Setup};
 use crate::boundary::Boundary;
@@ -20,8 +20,9 @@ const QUICK: (&str, &str) = ("gpt-6.1-terra", "low");
 /// refuse, which it is too ready to do.
 const CAREFUL: (&str, &str) = ("claude-sonnet-5.6", "low");
 
-/// The quick one and the careful one.
-pub struct Judge(CascadeReviewer, Arc<Reader>, Arc<Reader>);
+/// The quick one and the careful one, and the quick one for lists: told what to
+/// answer for one action, it answers so for a list too.
+pub struct Judge(CascadeReviewer, Arc<Reader>, Arc<Reader>, Arc<Reader>);
 
 impl std::fmt::Debug for Judge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -31,16 +32,16 @@ impl std::fmt::Debug for Judge {
 
 impl Judge {
     pub fn new(command: PathBuf, folder: PathBuf, boundary: Arc<Boundary>) -> Self {
-        let reader = |(model, effort): (&str, &str), name: &str| {
-            Arc::new(Reader::new(command.clone(), model.into(), Some(effort.into()), folder.join(name), boundary.clone()))
+        let reader = |(model, effort): (&str, &str), name: &str, policy: String| {
+            Arc::new(Reader::with(command.clone(), model.into(), Some(effort.into()), folder.join(name), boundary.clone(), policy))
         };
-        let (quick, careful) = (reader(QUICK, "quick"), reader(CAREFUL, "careful"));
-        Self(CascadeReviewer::new(quick.clone(), careful.clone()), quick, careful)
+        let (quick, careful) = (reader(QUICK, "quick", REVIEW_POLICY.into()), reader(CAREFUL, "careful", REVIEW_POLICY.into()));
+        Self(CascadeReviewer::new(quick.clone(), careful.clone()), quick, careful, reader(QUICK, "list", list_policy()))
     }
 
-    /// Starts both, so that the first review does not wait for that.
+    /// Starts them, so that the first review does not wait for that.
     pub async fn ready(&self) -> Result<()> {
-        tokio::try_join!(self.1.ready(), self.2.ready()).map(|_| ())
+        tokio::try_join!(self.1.ready(), self.2.ready(), self.3.ready()).map(|_| ())
     }
 }
 
@@ -48,6 +49,10 @@ impl Judge {
 impl AlignmentReviewer for Judge {
     async fn review(&self, r: &ReviewRequest) -> GuardResult<ReviewVerdict> {
         self.0.review(r).await
+    }
+
+    async fn clear(&self, list: &ListRequest) -> GuardResult<Vec<usize>> {
+        self.3.clear(list).await
     }
 }
 
@@ -66,7 +71,11 @@ impl std::fmt::Debug for Reader {
 
 impl Reader {
     pub fn new(command: PathBuf, model: String, effort: Option<String>, folder: PathBuf, boundary: Arc<Boundary>) -> Self {
-        let setup = Setup { command, model, effort, folder, agent: "review".into(), instructions: REVIEW_POLICY.into() };
+        Self::with(command, model, effort, folder, boundary, REVIEW_POLICY.into())
+    }
+
+    fn with(command: PathBuf, model: String, effort: Option<String>, folder: PathBuf, boundary: Arc<Boundary>, instructions: String) -> Self {
+        let setup = Setup { command, model, effort, folder, agent: "review".into(), instructions };
         Self { setup, boundary, aside: tokio::sync::OnceCell::new() }
     }
 
@@ -79,8 +88,8 @@ impl Reader {
 /// Reviews for one request see each other, and what one screen said cannot
 /// reach the next request. What the user adds later comes after the first
 /// line.
-fn topic(r: &ReviewRequest) -> &str {
-    r.user_request.lines().next().unwrap_or_default()
+fn topic(user_request: &str) -> &str {
+    user_request.lines().next().unwrap_or_default()
 }
 
 #[async_trait]
@@ -90,10 +99,21 @@ impl AlignmentReviewer for Reader {
         let shown = self.boundary.conceal(&PolicyReviewer::prompt(r)).await.map_err(GuardError)?;
         let aside = self.ready().await.map_err(failed)?;
         let start = std::time::Instant::now();
-        let answer = aside.ask_text(topic(r), shown).await.map_err(failed)?;
+        let answer = aside.ask_text(topic(&r.user_request), shown).await.map_err(failed)?;
         tracing::debug!(model = %self.setup.model, ms = start.elapsed().as_millis(), "reviewed");
         let mut v = parse_verdict(&answer)?;
         v.reason = self.boundary.reveal(&v.reason);
         Ok(v)
+    }
+
+    async fn clear(&self, list: &ListRequest) -> GuardResult<Vec<usize>> {
+        let failed = |e: anyhow::Error| GuardError(format!("{e:#}"));
+        let shown = self.boundary.conceal(&PolicyReviewer::list_prompt(list)).await.map_err(GuardError)?;
+        let aside = self.ready().await.map_err(failed)?;
+        let start = std::time::Instant::now();
+        let answer = aside.ask_text(topic(&list.user_request), shown).await.map_err(failed)?;
+        let cleared = parse_cleared(&answer, list.actions.len())?;
+        tracing::debug!(model = %self.setup.model, ms = start.elapsed().as_millis(), of = list.actions.len(), cleared = cleared.len(), "reviewed a list");
+        Ok(cleared)
     }
 }

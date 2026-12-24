@@ -493,6 +493,7 @@ impl Agent {
                 screen_summary: outline.chars().take(4000).collect(),
                 injection_score,
                 injection_error,
+                cleared: None,
             };
             let mut text = String::new();
             let mut spoken = 0usize;
@@ -924,12 +925,7 @@ is what you mean, make the click again and it will run.",
             _ => action.summary.clone(),
         };
         let plain = action.summary.clone();
-        // The reviewer cannot judge an app action by its id alone.
-        if let Tool::AppAction { id, .. } = &tool
-            && let Some(about) = self.app_action_description(id).await
-        {
-            action.summary = format!("{} ({about})", action.summary);
-        }
+        self.describe_app_action(&tool, &mut action).await;
 
         // A review can wait behind the model's other work; the user can
         // still stop the task meanwhile.
@@ -1088,6 +1084,28 @@ is what you mean, make the click again and it will run.",
                 }
                 StepResult::Failed(msg)
             }
+        }
+    }
+
+    /// What the gate would be asked about a call, on this screen. None if that
+    /// cannot be told yet, or the call would not get as far as the gate.
+    async fn foresee(&self, call: &ToolCall, native: &HashMap<String, String>, obs: &Observation) -> Option<ProposedAction> {
+        let tool = match native.get(&call.name) {
+            Some(id) => tools::parse_native(call, id),
+            None => tools::parse(call),
+        }
+        .ok()?;
+        let (mut action, _) = self.propose(&tool, call, obs, None).ok()?;
+        self.describe_app_action(&tool, &mut action).await;
+        Some(action)
+    }
+
+    /// The reviewer cannot judge an app action by its id alone.
+    async fn describe_app_action(&self, tool: &Tool, action: &mut ProposedAction) {
+        if let Tool::AppAction { id, .. } = tool
+            && let Some(about) = self.app_action_description(id).await
+        {
+            action.summary = format!("{} ({about})", action.summary);
         }
     }
 

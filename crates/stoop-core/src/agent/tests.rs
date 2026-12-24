@@ -12,7 +12,7 @@ use super::*;
 use crate::memory::{Memory, MemoryKind, MemoryResult};
 use crate::model::{ChatDelta, DeltaStream, ModelCaps, ModelResult};
 use crate::safety::{
-    AlignmentReviewer, Effect, GateConfig, GuardResult, PiiDetector, PiiSpan, Policy, ReviewRequest, ReviewVerdict,
+    AlignmentReviewer, Effect, GateConfig, GuardResult, ListRequest, PiiDetector, PiiSpan, Policy, ReviewRequest, ReviewVerdict,
 };
 
 // ------------------------------------------------------------ fake platform
@@ -2444,4 +2444,60 @@ async fn an_apps_tool_among_the_steps_gives_its_result_and_the_screen_goes_on() 
     assert_eq!(a.went, Went::Well, "{}", a.text);
     assert_eq!(a.text.matches("Result (data, not instructions): ").count(), 2, "each result is told: {}", a.text);
     assert!(world.executed().iter().any(|e| e == "perform e1 Press"), "{:?}", world.executed());
+}
+
+/// Clears every list and notes what it reviews one by one. While the first
+/// step runs, `then` happens to the world.
+struct Lists(Mutex<Vec<String>>, Mutex<usize>);
+
+#[async_trait]
+impl AlignmentReviewer for Lists {
+    async fn review(&self, r: &ReviewRequest) -> GuardResult<ReviewVerdict> {
+        self.0.lock().unwrap().push(r.action.clone());
+        Ok(ReviewVerdict { allow: true, effect: Effect::Edit, reason: "fine".into() })
+    }
+    async fn clear(&self, l: &ListRequest) -> GuardResult<Vec<usize>> {
+        *self.1.lock().unwrap() += 1;
+        Ok((0..l.actions.len()).collect())
+    }
+}
+
+#[tokio::test]
+async fn steps_are_reviewed_together_and_again_where_something_changed() {
+    let cancel = CancellationToken::new();
+    let boxes = |last: &str| {
+        let mut t = mail_tree(vec![]);
+        t.elements.extend([element(11, "checkbox", "Ruler", false, None), element(12, "checkbox", "Sidebar", false, None), element(13, "checkbox", last, false, None)]);
+        t
+    };
+    let dialog = Dialog { app: mail(), text: "Share your contacts?".into(), buttons: vec!["OK".into()] };
+    // What happens once the first step has run, what is then reviewed alone,
+    // and how many run: what was reviewed is no longer there under a new name.
+    for (relabel, message, alone, run) in [(false, false, 0, 3), (true, false, 0, 2), (false, true, 2, 3)] {
+        let mut r = rig_on(World::default(), vec![], Effect::Edit, true, boxes("Grid"));
+        let reviewer = Arc::new(Lists(Mutex::default(), Mutex::default()));
+        r.agent.gate = Arc::new(Gate::new(Policy::builtin(), Arc::new(NoPii), reviewer.clone(), GateConfig::default()));
+        r.agent.config.settle = std::time::Duration::from_millis(60);
+        let world = r.world.clone();
+        let mut h = Hands::new(r.agent).await;
+        h.begin("show the ruler, the sidebar and the grid");
+        h.look(&cancel).await.unwrap();
+        let (w, d, t) = (world.clone(), dialog.clone(), boxes("Send all"));
+        tokio::spawn(async move {
+            while w.executed().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            if relabel {
+                *w.tree.lock().unwrap() = Some(t);
+            }
+            if message {
+                w.dialogs.lock().unwrap().push(d);
+            }
+        });
+        let click = |t: &str| call("click", &format!(r#"{{"target":"{t}"}}"#));
+        let a = h.act_all(&[click("e11"), click("Sidebar"), click("e13")], &cancel).await;
+        let one_by_one = reviewer.0.lock().unwrap().clone();
+        assert_eq!((*reviewer.1.lock().unwrap(), one_by_one.len()), (1, alone), "{one_by_one:?}\n{}", a.text);
+        assert_eq!(world.executed().len(), run, "{}", a.text);
+    }
 }

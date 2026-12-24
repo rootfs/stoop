@@ -9,6 +9,7 @@ pub mod provenance;
 
 pub use audit::{AuditEntry, AuditSink, FileAudit};
 pub use gate::{
+    Cleared, ListRequest,
     AlignmentReviewer, Checks, Decision, Flag, Gate, GateConfig, GateOutcome, GuardError, GuardResult, InjectionDetector,
     PiiDetector, PiiKind, PiiSpan, ReviewRequest, ReviewVerdict, StepContext,
 };
