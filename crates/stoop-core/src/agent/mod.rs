@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use tokio_util::sync::CancellationToken;
 use stoop_platform::{
-    AppInfo, CaptureTarget, ElementAction, KeyOp, MouseButton, NoScreen, Platform, PlatformError, Point, PointerOp, TreeScope, Under,
+    AppInfo, CaptureTarget, ElementAction, KeyOp, MouseButton, NoScreen, Platform, PlatformError, Point, PointerOp, Rect, TreeScope, Under,
 };
 
 pub use hands::{Acted, Hands, Went, WholeScreen, says_and_shows};
@@ -40,7 +40,8 @@ pub enum AgentEvent {
     /// The task says it is done; its result is being looked at.
     Checking,
     Acting { summary: String },
-    Pointing { at: Point, label: String },
+    /// Where something is, for the user to look at.
+    Pointing { at: Rect, label: String },
     Held { summary: String, reason: String },
     /// The user is using the mouse or keyboard, and it waits for them to
     /// finish; `false` when it goes on.
@@ -68,6 +69,11 @@ pub trait AgentUi: Send + Sync {
     /// Announces a risky action and waits `seconds`. Must end promptly, as
     /// [`CountdownEnd::Stopped`], when `cancel` fires.
     async fn countdown(&self, summary: &str, seconds: u32, cancel: CancellationToken) -> CountdownEnd;
+    /// Whether [`AgentEvent::Pointing`] marks the place on the screen. Without
+    /// it nothing is ever pointed at, since the user would look in vain.
+    fn points(&self) -> bool {
+        false
+    }
     fn event(&self, e: AgentEvent);
 }
 
@@ -845,13 +851,19 @@ impl Agent {
                 return StepResult::Acknowledged("Plan noted; it is shown to you with each screen.".into());
             }
             Tool::Point { target, label } => {
-                return match obs.resolve(*target) {
-                    Ok(at) => {
-                        self.ui.event(AgentEvent::Pointing { at, label: label.clone() });
-                        StepResult::Acknowledged("Shown to the user.".into())
-                    }
-                    Err(e) => StepResult::Continue(e.to_string()),
+                let at = match obs.outline_of(*target) {
+                    Ok(at) => at,
+                    Err(e) => return StepResult::Continue(e.to_string()),
                 };
+                let displays = match self.platform.screen() {
+                    Some(s) => s.displays().await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                if !displays.is_empty() && !displays.iter().any(|d| d.frame.contains(at.center())) {
+                    return StepResult::Continue("Not shown: that is not in view. Scroll to it first.".into());
+                }
+                self.ui.event(AgentEvent::Pointing { at, label: label.clone() });
+                return StepResult::Acknowledged("Marked on the user's screen for a few seconds.".into());
             }
             _ => {}
         }
@@ -1516,6 +1528,7 @@ and say in your report that it is still to be done."
             app_actions: self.platform.app_actions().is_some(),
             memory: self.memory.is_some(),
             results: false,
+            point: self.ui.points(),
         }
     }
 
@@ -2204,8 +2217,8 @@ fn is_screen_action(call: &ToolCall) -> bool {
 }
 
 fn needs_screen(tool: &str) -> bool {
-    const NAMES: [&str; 12] = [
-        "click", "double_click", "right_click", "drag", "scroll", "type_text", "replace_text", "press", "switch", "open", "wait", "answer",
+    const NAMES: [&str; 13] = [
+        "point", "click", "double_click", "right_click", "drag", "scroll", "type_text", "replace_text", "press", "switch", "open", "wait", "answer",
     ];
     NAMES.contains(&tool)
 }

@@ -280,6 +280,7 @@ a page (pagedown, or scroll) gives all that came into view, and it stops by itse
                 "for": { "type": "string", "description": "For wait: words to wait for." },
                 "app": { "type": "string", "description": "For answer." },
                 "button": { "type": "string", "description": "For answer." },
+                "label": { "type": "string", "description": "For point." },
                 "args": { "type": "object", "description": "For a tool with __ in its name: its arguments." },
             } },
         } } }),
@@ -667,7 +668,7 @@ added to its job.",
         let added_while = added.clone();
         // Looking changes nothing, so it need not wait.
         let reads = self.0.reads.contains(name);
-        let looks = reads || matches!(name, LOOK | PICTURE | "more");
+        let looks = reads || matches!(name, LOOK | PICTURE | "more" | "point");
         if !looks && let Some(first) = hear_out(speaking, added, &cancel).await {
             return vec![ContentBlock::text(first)];
         }

@@ -119,13 +119,16 @@ pub struct ToolSet {
     pub memory: bool,
     /// App tools return results, which may be too long to show at once.
     pub results: bool,
+    /// There is a way to mark a place on the screen.
+    pub point: bool,
 }
 
 impl ToolSet {
     pub fn offers(&self, name: &str) -> bool {
         match name {
             "click" | "double_click" | "right_click" | "drag" | "type_text" | "replace_text" | "press" | "scroll" | "answer" => self.see && self.drive,
-            "point" | "wait" | "switch" => self.see,
+            "wait" | "switch" => self.see,
+            "point" => self.see && self.point,
             "app_action" => self.app_actions,
             "recall" => self.memory,
             "more" => self.results,
@@ -182,7 +185,7 @@ reword or remove them. find is copied exactly from the text and must be there on
         ),
         spec(
             "point",
-            "Show the user where something is, without acting.",
+            "Mark a thing on the screen for a few seconds, with a word or two beside it, and do nothing to it: for when the user asks where something is, or wants to do it themselves.",
             json!({ "target": t, "label": { "type": "string" } }),
             &["target", "label"],
         ),
@@ -486,7 +489,7 @@ mod tests {
 
     #[test]
     fn app_action_is_offered_only_when_the_platform_has_them() {
-        let mac = ToolSet { see: true, drive: true, app_actions: false, memory: false, results: false };
+        let mac = ToolSet { see: true, drive: true, app_actions: false, memory: false, results: false, point: false };
         assert!(!specs(mac).iter().any(|s| s.name == "app_action"));
         assert!(specs(ToolSet { app_actions: true, ..mac }).iter().any(|s| s.name == "app_action"));
     }

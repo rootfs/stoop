@@ -4,10 +4,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
+use stoop_platform::Rect;
+
+/// A place on the screen for the user to look at, and what to say of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mark {
+    pub at: Rect,
+    pub label: String,
+}
 
 /// Follows what the hands do, for whoever shows it.
 pub struct Watch {
     tell: Box<dyn Fn(String) + Send + Sync>,
+    mark: Option<Box<dyn Fn(Mark) + Send + Sync>>,
     acting: AtomicBool,
     rest: AtomicBool,
     /// What goes on beside the conversation.
@@ -28,7 +37,7 @@ impl Default for Watch {
 
 impl Watch {
     pub fn telling(tell: impl Fn(String) + Send + Sync + 'static) -> Self {
-        Self { tell: Box::new(tell), acting: AtomicBool::new(false), rest: AtomicBool::new(false), beside: Mutex::default() }
+        Self { tell: Box::new(tell), mark: None, acting: AtomicBool::new(false), rest: AtomicBool::new(false), beside: Mutex::default() }
     }
     pub(crate) fn beside(&self, what: String) {
         *self.beside.lock().unwrap_or_else(PoisonError::into_inner) = what;
@@ -36,6 +45,21 @@ impl Watch {
     /// What helpers are at now. Empty if there are none.
     pub fn at_work(&self) -> String {
         self.beside.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+    /// With `mark` to draw marks on the screen.
+    #[must_use]
+    pub fn marking(mut self, mark: impl Fn(Mark) + Send + Sync + 'static) -> Self {
+        self.mark = Some(Box::new(mark));
+        self
+    }
+    /// Whether marks are drawn at all.
+    pub(crate) fn marks(&self) -> bool {
+        self.mark.is_some()
+    }
+    pub(crate) fn mark(&self, m: Mark) {
+        if let Some(f) = &self.mark {
+            f(m);
+        }
     }
     /// The assistant may be using the mouse or keyboard right now.
     pub fn acting(&self) -> bool {
@@ -109,6 +133,7 @@ pub fn describe(tool: &str, args: &Value, label: &dyn Fn(&str) -> Option<String>
         "look" | "picture" | "more" => "Looking at the screen".into(),
         "open" => text("target").map_or("Opening".into(), |t| format!("Opening {}", if t.contains("://") { site(t) } else { short(t) })),
         "click" => target().map_or("Clicking".into(), |l| format!("Clicking “{l}”")),
+        "point" => text("label").map_or("Showing you where".into(), |l| format!("Showing you “{}”", short(l))),
         "rest" => "Going to sleep".into(),
         "voice" => "Changing the voice".into(),
         "helper" => text("name").map_or("Handing it over".into(), |n| format!("Handing over “{}”", short(n))),
@@ -164,6 +189,7 @@ pub fn aloud(tool: &str, args: &Value, said: &str) -> Option<String> {
     }
     said.is_ascii().then(|| match tool {
         "look" | "picture" | "more" => "Let me look.".into(),
+        "point" => "Here.".into(),
         "steps" | "click" | "press" | "drag" | "scroll" | "switch" | "answer" => "On it.".into(),
         "type_text" | "replace_text" => "Writing it now.".into(),
         t => format!("{}.", describe(t, args, &|_| None)),

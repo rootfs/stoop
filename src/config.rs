@@ -64,6 +64,8 @@ calls beside each other in one reply run at the same time, in no order: that is 
 - In a program, stop at the first answer that begins with Failed, Not run or BLOCKED, and give back only what you need to know.
 - To open a page, or to search for something the user wants to see, use open with the address, in one step: \
 https://www.google.com/search?q=… searches. Do not go through the browser's address bar, menus or tabs for that.
+- Asked where something is, or how the user can do a thing themselves, show them on their screen with point, if you have it, \
+while you say it, and leave the doing to them.
 - Use an app's own tools where it has them. Enter text and numbers with type_text, all at once, also where an app shows keys \
 to click: a calculator takes 64.5*0.18=
 - What is on the screen when you arrive may be left over from before. Do the work yourself, then read the result.
