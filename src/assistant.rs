@@ -22,6 +22,7 @@ use stoop_speech::SentenceSplitter;
 use crate::boundary::Boundary;
 use crate::brain::{Approve, Copilot, Event, Setup};
 use crate::config::Config;
+use crate::crew::{Crew, Note};
 use crate::doing::{Watch, aloud, still};
 use crate::judge::Judge;
 use crate::hands::{NAME, Served, Server};
@@ -44,6 +45,14 @@ const WARM_UP: &str = "(The user has not said anything yet. Answer only: ready)"
 const WARMING: Duration = Duration::from_secs(8);
 /// Work that has gone on for this long without a word is mentioned.
 const QUIET: Duration = Duration::from_secs(15);
+/// Sent when a helper is done and nothing else is going on.
+const NEWS: &str = "(This is from the app: the user has said nothing new. Tell them now what came of it, in a sentence or two and in the \
+language you two speak. If they wanted to see it, or something was to be done with it, do that too.)";
+/// Told with what the user adds in the middle of work.
+const ANOTHER: &str = "You are in the middle of something. If this changes that, go by it. If it is something else, do both: hand the \
+one that needs no screen over with helper now, and go on with the other yourself.";
+/// Sent when that happens in the middle of work.
+const MEANWHILE: &str = "(This is from the app, while you work. Tell the user of it in a sentence, and go on with what you are doing.)";
 /// Seconds before a tool of another MCP server runs, for the user to stop it.
 const OTHER_TOOLS: u32 = 3;
 
@@ -134,6 +143,7 @@ pub struct Assistant {
     ui: Arc<CurrentUi>,
     parts: tokio::sync::OnceCell<Parts>,
     watch: Arc<Watch>,
+    crew: Arc<Crew>,
     /// Told to the brain with the next request.
     cut_off: Mutex<Option<CutOff>>,
     /// Counts the times the user cut in: what a reply says after that is not
@@ -214,14 +224,20 @@ pub async fn prepare(config: &Config) -> Result<(Stack, Arc<Boundary>)> {
 impl Assistant {
     /// `boundary` is the one the stack's reviewer goes by.
     pub fn new(stack: Stack, config: Config, boundary: Arc<Boundary>) -> Self {
-        Self { stack, config, boundary, ui: Arc::new(CurrentUi(RwLock::default())), parts: tokio::sync::OnceCell::new(), watch: Arc::default(), cut_off: Mutex::default(), cuts: AtomicU64::new(0), running_out: tokio::sync::Mutex::default(), lost: Mutex::default(), doubtful: Mutex::default(), shorter: Shorter::default() }
+        Self { stack, config, boundary, ui: Arc::new(CurrentUi(RwLock::default())), parts: tokio::sync::OnceCell::new(), watch: Arc::default(), crew: Crew::new(Arc::default()), cut_off: Mutex::default(), cuts: AtomicU64::new(0), running_out: tokio::sync::Mutex::default(), lost: Mutex::default(), doubtful: Mutex::default(), shorter: Shorter::default() }
     }
 
     /// Has `watch` told what the hands do.
     #[must_use]
     pub fn watched(mut self, watch: Arc<Watch>) -> Self {
+        self.crew = Crew::new(watch.clone());
         self.watch = watch;
         self
+    }
+
+    /// The user stops all that goes on beside the conversation.
+    pub fn stop_helpers(&self) {
+        self.crew.stop_all();
     }
 
     /// Starts the brain and the hands, and has the model read its
@@ -263,7 +279,7 @@ impl Assistant {
                     ui: self.ui.clone(),
                     config: AgentConfig { dry_run: self.config.dry_run, ..AgentConfig::default() },
                 };
-                let hands = Server::new(agent, self.boundary.clone(), self.watch.clone(), Some(s.speech.clone())).await;
+                let hands = Server::new(agent, self.boundary.clone(), self.watch.clone(), Some(s.speech.clone()), &self.crew).await;
                 let served = hands.serve().await?;
                 let setup = Setup {
                     command: self.config.copilot.clone(),
@@ -281,6 +297,8 @@ impl Assistant {
                         let tool = call.what;
                         match asks(checks, call.grave) {
                             Asks::Nothing => true,
+                            // Nobody could stop what they do not know of.
+                            _ if call.beside => false,
                             Asks::Touch => ui.in_person(&format!("run: {tool}")).await,
                             Asks::Wait => {
                                 ui.countdown(&format!("use {tool}"), OTHER_TOOLS, CancellationToken::new()).await == CountdownEnd::Elapsed
@@ -301,6 +319,7 @@ impl Assistant {
                 }
                 tracing::info!(model = %setup.model, session = %brain.session(), tokens = brain.size(), "ready");
                 let brain = Arc::new(brain);
+                self.crew.serve(&brain, hands.clone(), s.platform.clone());
                 if Shorter::is_long(&brain) {
                     self.shorter.recall(&brain, &self.boundary).await?;
                 }
@@ -359,8 +378,11 @@ impl Assistant {
     async fn go(&self, mut job: Job) -> Result<Outcome> {
         let parts = self.parts(job.platform.clone()).await?;
         self.ui.set(job.ui.clone(), job.platform.clone());
-        let spoken = matches!(job.request, Request::Spoken(_));
+        let news = matches!(job.request, Request::News);
+        let spoken = news || matches!(job.request, Request::Spoken(_));
         let words = match job.request {
+            Request::News if self.crew.has_news() => NEWS.to_owned(),
+            Request::News => String::new(),
             Request::Text(ref mut t) => std::mem::take(t),
             Request::Spoken(ref mut s) => tokio::select! {
                 t = &mut s.transcript => t.unwrap_or_default(),
@@ -371,7 +393,7 @@ impl Assistant {
             return Ok(Outcome::Replied(String::new()));
         }
         let mut said = String::new();
-        let r = self.work(&mut job, parts, spoken, words.clone(), &mut said).await;
+        let r = self.work(&mut job, parts, spoken, news, words.clone(), &mut said).await;
         self.shorter.went(&words, &said);
         if matches!(r, Ok(Outcome::Done(_) | Outcome::Replied(_))) && self.running_out.lock().await.is_none() {
             self.shorter.begin(&parts.brain, &self.boundary).await;
@@ -379,13 +401,16 @@ impl Assistant {
         r
     }
 
-    async fn work(&self, job: &mut Job, parts: &Parts, spoken: bool, words: String, said: &mut String) -> Result<Outcome> {
-        let mut ended = parts.hands.begin(&words, job.platform.clone(), job.user_speaking.clone(), job.cancel.clone()).await;
+    async fn work(&self, job: &mut Job, parts: &Parts, spoken: bool, news: bool, words: String, said: &mut String) -> Result<Outcome> {
+        // What the user said last: it is still for that, and in that language.
+        let mut asked_for = if news { parts.hands.request().await } else { words.clone() };
+        let mut reports = self.crew.news();
+        let mut ended = parts.hands.begin(&asked_for, job.platform.clone(), job.user_speaking.clone(), job.cancel.clone()).await;
         let mut next = words;
         let mut acted = false;
         let mut spoke = std::time::Instant::now();
         // What it is sent next is a word of ours, not the user's.
-        let mut ours = false;
+        let mut ours = news;
         let mut pressed = false;
         'turn: loop {
             self.make_way(&parts.brain).await;
@@ -400,8 +425,12 @@ impl Assistant {
                 None => job.platform.apps().frontmost().ok().map(|a| format!("In front on the Mac: {}", a.name)),
             };
             let text = message(&next, spoken && !std::mem::take(&mut ours), place.as_deref(), cut_off, lost, &self.doubts());
+            let mut note = self.crew.note(&Note::default());
             let text = self.boundary.conceal(&format!("{}{text}", since.unwrap_or_default())).await;
             let text = text.map_err(|e| anyhow::anyhow!("what you said could not be checked for personal data: {e}"))?;
+            // Helpers' reports are the brain's own words. With names and places
+            // hidden in them it could not go on with them.
+            let text = format!("{}{text}", note.text);
             let asked = std::time::Instant::now();
             let mut first = true;
             self.shorter.heard("User", &text);
@@ -431,7 +460,8 @@ impl Assistant {
                     }
                     Some(s) = job.steer.recv() => {
                         parts.hands.also(&s.text).await;
-                        let more = self.boundary.conceal(&message(&s.text, spoken, None, None, None, &self.doubts())).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                        asked_for.clone_from(&s.text);
+                        let more = self.boundary.conceal(&message(&s.text, spoken, working.then_some(ANOTHER), None, None, &self.doubts())).await.map_err(|e| anyhow::anyhow!("{e}"))?;
                         if !talking && parts.brain.add(&more).await {
                             self.shorter.heard("User", &more);
                             cuts = self.cuts.load(Ordering::Relaxed);
@@ -440,6 +470,14 @@ impl Assistant {
                         self.drop_turn(&parts.brain, turn, said, working).await;
                         next = s.text;
                         continue 'turn;
+                    }
+                    Ok(()) = reports.changed(), if working => {
+                        let more = self.crew.note(&note);
+                        let text = format!("{}{MEANWHILE}", more.text);
+                        if more.has_reports() && self.crew.has_news() && parts.brain.add(&text).await {
+                            self.shorter.heard("The app", &text);
+                            note.and(more);
+                        }
                     }
                     _ = tick.tick(), if talking && self.cuts.load(Ordering::Relaxed) != cuts => {
                         if talked_over.get_or_insert_with(std::time::Instant::now).elapsed() > LAST_WORDS {
@@ -485,14 +523,14 @@ impl Assistant {
                             if said.is_empty()
                                 && spoken
                                 && self.cuts.load(Ordering::Relaxed) == cuts
-                                && let Some(s) = aloud(tool, &args, &next)
+                                && let Some(s) = aloud(tool, &args, &asked_for)
                             {
                                 spoke = std::time::Instant::now();
                                 self.say(&job.ui, &s, said).await;
                             } else if spoken
                                 && spoke.elapsed() > QUIET
                                 && self.cuts.load(Ordering::Relaxed) == cuts
-                                && let Some(s) = still(&next)
+                                && let Some(s) = still(&asked_for)
                             {
                                 spoke = std::time::Instant::now();
                                 job.ui.say(s).await;
@@ -508,6 +546,9 @@ impl Assistant {
             }
             tracing::info!(ms = asked.elapsed().as_millis(), "answered");
             let end = turn.await??;
+            if !matches!(end, TurnEnd::Cancelled) {
+                self.crew.told(&note);
+            }
             // Reporting that something failed is not the end of it: it is to
             // find out why, once, unless it has asked the user.
             let undone = parts.hands.left_undone();
@@ -562,6 +603,10 @@ impl Brain for Assistant {
 
     fn doubtful(&self, words: &[String]) {
         self.doubtful.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(words);
+    }
+
+    fn has_news(&self) -> bool {
+        self.crew.has_news()
     }
 
     async fn run(&self, job: Job) -> Outcome {

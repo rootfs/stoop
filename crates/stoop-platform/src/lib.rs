@@ -143,6 +143,8 @@ pub enum NoScreen {
     LidClosed,
     Locked,
     Asleep,
+    /// There is one, and it is not for whoever asks.
+    Taken,
 }
 
 impl NoScreen {
@@ -151,6 +153,7 @@ impl NoScreen {
             Self::LidClosed => "the lid is closed",
             Self::Locked => "the screen is locked",
             Self::Asleep => "the display is asleep",
+            Self::Taken => "it is for the one who talks with the user",
         }
     }
 }

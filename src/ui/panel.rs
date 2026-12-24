@@ -613,6 +613,7 @@ fn line(s: &State) -> String {
         Phase::Failed => "Click the orb to try again".into(),
         Phase::Hearing | Phase::Starting => String::new(),
         Phase::Listening if !s.hint.is_empty() => s.hint.into(),
+        Phase::Listening if !s.beside.is_empty() => s.beside.clone(),
         Phase::Thinking if s.doing.is_empty() && s.said.is_empty() => "Thinking…".into(),
         _ => s.doing.clone(),
     }

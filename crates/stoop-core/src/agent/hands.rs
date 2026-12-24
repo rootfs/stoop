@@ -17,7 +17,8 @@ use stoop_platform::{AppInfo, AppWindow, CaptureTarget, Dialog, Element, Frame, 
 use super::names;
 use super::observe::SeenScreen;
 use super::tools::{self, ToolSet};
-use super::{Agent, Observation, Outcome, StepResult, TaskState, UNTRUSTED_NOTE, general_tools, is_browser, is_screen_action, tool_apps};
+use super::offscreen::OffScreen;
+use super::{Agent, AgentUi, Observation, Outcome, StepResult, TaskState, UNTRUSTED_NOTE, general_tools, is_browser, is_screen_action, needs_screen, tool_apps};
 use crate::model::{ToolCall, ToolSpec};
 use crate::safety::{Cleared, Origin, ProvenanceLedger, StepContext};
 
@@ -105,6 +106,8 @@ pub struct Hands {
     takeover: futures::stream::BoxStream<'static, UserInputActivity>,
     state: TaskState,
     ledger: ProvenanceLedger,
+    /// What of it others know, for hands that work beside others.
+    shared: u64,
     request: String,
     trajectory: Vec<String>,
     /// Tool output not yet screened for injection.
@@ -187,6 +190,7 @@ impl Hands {
             takeover,
             state,
             ledger: ProvenanceLedger::new(),
+            shared: 0,
             request: String::new(),
             trajectory: Vec::new(),
             tool_text: Vec::new(),
@@ -198,6 +202,99 @@ impl Hands {
             cleared: None,
             goes_on: false,
         }
+    }
+
+    /// Hands for a job that goes on beside this one, for the same request.
+    /// They have every tool that needs no screen, whatever it works on. They
+    /// know where all that was read so far came from.
+    pub async fn beside(&mut self, platform: Arc<dyn Platform>, ui: Arc<dyn AgentUi>) -> Self {
+        let a = &self.agent;
+        let agent = Agent {
+            platform: Arc::new(OffScreen(platform)),
+            model: a.model.clone(),
+            gate: a.gate.clone(),
+            injection: a.injection.clone(),
+            audit: a.audit.clone(),
+            memory: a.memory.clone(),
+            ui,
+            config: a.config.clone(),
+        };
+        let mut hands = Self::new(agent).await;
+        hands.specs.retain(|s| !needs_screen(&s.name));
+        (hands.withheld, hands.private) = (self.withheld.clone(), self.private.clone());
+        hands.begin(&self.request);
+        hands.catch_up(self);
+        hands
+    }
+
+    /// Judges what a tool just read, before anything acts on it.
+    pub async fn screen_read(&mut self) {
+        if self.tool_text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.tool_text);
+        let (score, error) = self.agent.screen_injection(&[&text]).await;
+        let worst = [self.screened.0, score].into_iter().flatten().reduce(f32::max);
+        self.screened = (worst, error.or(self.screened.1.take()));
+    }
+
+    /// Whether a call of `tool` changes nothing and works on no app, so that
+    /// any number can run at once.
+    pub fn only_reads(&self, tool: &str) -> bool {
+        let actions = self.agent.platform.app_actions();
+        self.works_on(tool).is_none() && self.native.get(tool).is_some_and(|id| actions.is_some_and(|a| a.read_only(id)))
+    }
+
+    /// Takes the place of `main` for one call.
+    pub fn stand_in_for(&mut self, main: &Self) {
+        self.begin("");
+        self.request.clone_from(&main.request);
+        self.trajectory.clone_from(&main.trajectory);
+        self.ledger = main.ledger.clone();
+        self.shared = self.ledger.mark();
+        // Its own was passed on, and is judged there.
+        self.tool_text.clear();
+        self.is_warned_like(main);
+    }
+
+    /// What was read by `main` may try to give orders here as well.
+    fn is_warned_like(&mut self, main: &Self) {
+        self.screened.clone_from(&main.screened);
+        self.tool_text.extend(main.tool_text.iter().cloned());
+    }
+
+    /// Learns what `main` has read since. For hands beside it.
+    pub fn catch_up(&mut self, main: &Self) {
+        let mut all = main.ledger.clone();
+        let mark = all.mark();
+        all.take_in(&self.ledger, self.shared);
+        (self.ledger, self.shared) = (all, mark);
+        self.is_warned_like(main);
+        if self.request != main.request {
+            self.request.push_str("\nLater: ");
+            self.request.push_str(&main.request);
+        }
+    }
+
+    /// Takes in what `beside` has read, and this that is told of it.
+    pub fn learn(&mut self, beside: &mut Self, told: &str) {
+        self.ledger.take_in(&beside.ledger, beside.shared);
+        beside.shared = beside.ledger.mark();
+        self.blocks += std::mem::take(&mut beside.blocks);
+        if let Some(rest) = beside.state.reading.take() {
+            self.state.reading = Some(rest);
+        }
+        self.tool_text.push(told.to_owned());
+    }
+
+    #[cfg(test)]
+    pub(super) fn source_of(&self, words: &str) -> crate::safety::Attribution {
+        self.ledger.attribute(words)
+    }
+
+    /// What the user asked for.
+    pub fn request(&self) -> &str {
+        &self.request
     }
 
     /// Tells the reviewer nothing of the screens that `w` picks out.
@@ -252,6 +349,8 @@ impl Hands {
         self.trajectory.clear();
         self.blocks = 0;
         self.state = TaskState {
+            // Said once, it is known; again with each request it only delays.
+            pointed_to_tools: std::mem::take(&mut self.state.pointed_to_tools),
             actions: std::mem::take(&mut self.state.actions),
             tool_apps: std::mem::take(&mut self.state.tool_apps),
             general_tools: std::mem::take(&mut self.state.general_tools),
@@ -710,11 +809,7 @@ impl Hands {
                 return going_on(format!("Not run: {e}"));
             }
         } else if !self.tool_text.is_empty() {
-            // What a tool just read is judged before anything acts on it.
-            let text = std::mem::take(&mut self.tool_text);
-            let (score, error) = self.agent.screen_injection(&[&text]).await;
-            let worst = [self.screened.0, score].into_iter().flatten().reduce(f32::max);
-            self.screened = (worst, error.or(self.screened.1.take()));
+            self.screen_read().await;
         }
         let Some(obs) = self.obs.take() else { return going_on("Not run: the screen could not be seen.".into()) };
         let outline = obs.outline();

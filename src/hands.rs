@@ -5,8 +5,8 @@
 //! tool answers is checked before it leaves, and what comes back has the real
 //! words put in before it is used.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -29,11 +29,12 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use stoop_app::speech::Speech;
-use stoop_core::agent::{UNTRUSTED_NOTE, says_and_shows, Agent, Hands, Observation, Outcome, Went};
+use stoop_core::agent::{UNTRUSTED_NOTE, says_and_shows, Agent, AgentEvent, AgentUi, CountdownEnd, Hands, Observation, Outcome, Went};
 use stoop_core::model::ToolCall;
 use stoop_platform::Platform;
 
 use crate::boundary::Boundary;
+use crate::crew::Crew;
 use crate::told::Told;
 use crate::doing::{Watch, describe};
 use crate::brain;
@@ -45,6 +46,8 @@ const PICTURE: &str = "picture";
 const STEPS: &str = "steps";
 const REST: &str = "rest";
 const VOICE: &str = "voice";
+const HELPER: &str = "helper";
+const STOP_HELPER: &str = "stop_helper";
 /// Steps in one go.
 const MAX_STEPS: usize = 12;
 
@@ -103,6 +106,61 @@ const THE_WHOLE: &str = "The whole screen as it is now, not only the app in fron
 its place in this picture: target {\"x\": …, \"y\": …}. Private apps, notifications and web pages behind the one in front are left \
 out.";
 
+/// Nobody is there to be asked or told.
+pub(crate) struct Nobody;
+
+#[async_trait::async_trait]
+impl AgentUi for Nobody {
+    async fn say(&self, _: &str) {}
+    async fn countdown(&self, _: &str, _: u32, _: CancellationToken) -> CountdownEnd {
+        CountdownEnd::Stopped
+    }
+    fn event(&self, _: AgentEvent) {}
+}
+
+/// Tells whether an action waits for the user to leave the mouse alone.
+struct Holding {
+    ui: Arc<dyn AgentUi>,
+    holds: Arc<watch::Sender<bool>>,
+}
+
+#[async_trait::async_trait]
+impl AgentUi for Holding {
+    async fn say(&self, text: &str) {
+        self.ui.say(text).await;
+    }
+    async fn countdown(&self, summary: &str, seconds: u32, cancel: CancellationToken) -> CountdownEnd {
+        self.ui.countdown(summary, seconds, cancel).await
+    }
+    fn event(&self, e: AgentEvent) {
+        if let AgentEvent::HandsOff(h) = &e {
+            self.holds.send_replace(*h);
+        }
+        self.ui.event(e);
+    }
+}
+
+/// Ends once the user says something while an action waits for them. Gives
+/// what they said.
+async fn spoken_to(mut holds: watch::Receiver<bool>, mut added: watch::Receiver<String>) -> String {
+    loop {
+        let mut gone = holds.wait_for(|h| *h).await.is_err();
+        added.borrow_and_update();
+        if !gone {
+            let said = tokio::select! {
+                r = added.changed() => { gone = r.is_err(); true }
+                r = holds.wait_for(|h| !*h) => { gone = r.is_err(); false }
+            };
+            if said && !gone {
+                return added.borrow().clone();
+            }
+        }
+        if gone {
+            return std::future::pending().await;
+        }
+    }
+}
+
 /// What the running request needs of the hands.
 struct Job {
     cancel: CancellationToken,
@@ -142,16 +200,33 @@ async fn hear_out(mut speaking: watch::Receiver<bool>, mut added: watch::Receive
     Some(format!("Not run: the user was still talking, and added: \"{words}\" Take that in, then go on."))
 }
 
+/// What the hands are given.
+struct Around {
+    platform: Arc<dyn Platform>,
+    holds: Arc<watch::Sender<bool>>,
+    boundary: Arc<Boundary>,
+    watch: Arc<Watch>,
+    speech: Option<Speech>,
+    crew: Option<Weak<Crew>>,
+}
+
 struct Inner {
     /// What it hears and speaks with, if it does.
     speech: Option<Speech>,
     hands: tokio::sync::Mutex<Hands>,
+    /// More of them, for what only reads and need not wait for the others.
+    readers: Mutex<Vec<Hands>>,
+    platform: Arc<dyn Platform>,
+    reads: HashSet<String>,
+    holds: Arc<watch::Sender<bool>>,
     boundary: Arc<Boundary>,
     job: Mutex<Job>,
     tools: Vec<Tool>,
     watch: Arc<Watch>,
     trouble: Mutex<Trouble>,
     told: Mutex<Told>,
+    /// Who helps. A helper has no helpers.
+    crew: Option<Weak<Crew>>,
 }
 
 #[derive(Clone)]
@@ -174,6 +249,36 @@ fn tool(name: &str, about: &str, schema: Value, reads: bool) -> Tool {
     let mut t = Tool::new(name.to_owned(), about.to_owned(), schema.as_object().cloned().unwrap_or_default());
     t.annotations = Some(ToolAnnotations::from_raw(None, Some(reads), None, None, Some(false)));
     t
+}
+
+/// Several of the other tools in one call.
+fn steps_tool(hands: &Hands) -> Tool {
+    let kinds: Vec<&str> = hands.specs().iter().map(|s| s.name.as_str()).filter(|n| *n != "more").collect();
+    tool(
+        STEPS,
+        "Do several things in one go: each step is one of the other tools with its arguments, those of apps and web__read \
+too. They run in this order and stop at the first that does not work. You get what each step gave and changed, and the screen at \
+the end. Every call you make takes the user seconds of waiting, so use this whenever you know more than the next step: the same \
+thing for every slide, row or page, or filling in a form and sending it off.",
+        json!({ "type": "object", "required": ["steps"], "properties": { "steps": {
+            "type": "array", "minItems": 1, "maxItems": MAX_STEPS,
+            "items": { "type": "object", "required": ["tool"], "properties": {
+                "tool": { "type": "string", "enum": kinds },
+                "target": { "type": "string", "description": "What is written on the element, or its id." },
+                "text": { "type": "string", "description": "For type_text." },
+                "find": { "type": "string", "description": "For replace_text." },
+                "replace": { "type": "string", "description": "For replace_text." },
+                "keys": { "type": "array", "items": { "type": "string" }, "description": "For press." },
+                "dy": { "type": "number", "description": "For scroll." },
+                "window": { "type": "string", "description": "For switch." },
+                "for": { "type": "string", "description": "For wait: words to wait for." },
+                "app": { "type": "string", "description": "For answer." },
+                "button": { "type": "string", "description": "For answer." },
+                "args": { "type": "object", "description": "For a tool with __ in its name: its arguments." },
+            } },
+        } } }),
+        false,
+    )
 }
 
 /// So many names are enough; more would slow down the recogniser.
@@ -218,10 +323,13 @@ If you need to know what is in it, ask the user."
 
 impl Server {
     /// `agent`'s model is not used.
-    pub async fn new(agent: Agent, boundary: Arc<Boundary>, watch: Arc<Watch>, speech: Option<Speech>) -> Self {
+    pub async fn new(mut agent: Agent, boundary: Arc<Boundary>, watch: Arc<Watch>, speech: Option<Speech>, crew: &Arc<Crew>) -> Self {
         if let Some(screen) = agent.platform.screen() {
             screen.prepare_reading();
         }
+        let platform = agent.platform.clone();
+        let holds = Arc::new(watch::Sender::new(false));
+        agent.ui = Arc::new(Holding { ui: agent.ui, holds: holds.clone() });
         let mut hands = Hands::new(agent).await;
         let line = boundary.clone();
         hands.withhold(Arc::new(move |o| line.is_private(o)));
@@ -261,32 +369,64 @@ by calling you.",
                 true,
             ));
         }
-        let kinds: Vec<&str> = hands.specs().iter().map(|s| s.name.as_str()).filter(|n| *n != "more").collect();
         tools.push(tool(
-            STEPS,
-            "Do several things in one go: each step is one of the other tools with its arguments, those of apps and web__read \
-too. They run in this order and stop at the first that does not work. You get what each step gave and changed, and the screen at \
-the end. Every call you make takes the user seconds of waiting, so use this whenever you know more than the next step: the same \
-thing for every slide, row or page, or filling in a form and sending it off.",
-            json!({ "type": "object", "required": ["steps"], "properties": { "steps": {
-                "type": "array", "minItems": 1, "maxItems": MAX_STEPS,
-                "items": { "type": "object", "required": ["tool"], "properties": {
-                    "tool": { "type": "string", "enum": kinds },
-                    "target": { "type": "string", "description": "What is written on the element, or its id." },
-                    "text": { "type": "string", "description": "For type_text." },
-                    "find": { "type": "string", "description": "For replace_text." },
-                    "replace": { "type": "string", "description": "For replace_text." },
-                    "keys": { "type": "array", "items": { "type": "string" }, "description": "For press." },
-                    "dy": { "type": "number", "description": "For scroll." },
-                    "window": { "type": "string", "description": "For switch." },
-                    "for": { "type": "string", "description": "For wait: words to wait for." },
-                    "app": { "type": "string", "description": "For answer." },
-                    "button": { "type": "string", "description": "For answer." },
-                    "args": { "type": "object", "description": "For a tool with __ in its name: its arguments." },
-                } },
-            } } }),
+            HELPER,
+            "Hand a job to a helper, who does it beside you while you go on and talk with the user. A helper can use every tool \
+of yours that needs no screen, and all of them at once. It does not see the screen and does not know \
+what was said, so put all it needs into the job: what is wanted, names, places, dates, addresses, files, and what to report. This \
+returns at once. For several jobs, call it several times beside each other. With the name of one that is at work, what you say is \
+added to its job.",
+            json!({ "type": "object", "required": ["name", "job"], "properties": {
+                "name": { "type": "string", "description": "One to three words in the user's language, such as: hotel search." },
+                "job": { "type": "string" },
+            } }),
             false,
         ));
+        tools.push(tool(
+            STOP_HELPER,
+            "Stop a helper, when the user no longer wants what it does. Without a name: all of them.",
+            json!({ "type": "object", "properties": { "name": { "type": "string" } } }),
+            false,
+        ));
+        Self::with(hands, tools, Around { platform, holds, boundary, watch, speech, crew: Some(Arc::downgrade(crew)) })
+    }
+
+    /// Hands for a helper: every tool that needs no screen.
+    pub async fn beside(&self, platform: Arc<dyn Platform>, ui: Arc<dyn AgentUi>) -> Self {
+        let hands = self.0.hands.lock().await.beside(platform.clone(), ui).await;
+        let boundary = self.0.boundary.clone();
+        let around = Around { platform, holds: Arc::default(), boundary, watch: Arc::default(), speech: None, crew: None };
+        Self::with(hands, Vec::new(), around)
+    }
+
+    /// Has a helper know what the one it helps has read and was asked since.
+    pub async fn catch_up(&self, main: &Self) {
+        // The one it helps comes first, here and in `learn`, or each could
+        // wait for the other.
+        let main = main.0.hands.lock().await;
+        self.0.hands.lock().await.catch_up(&main);
+    }
+
+    /// Takes in what a helper has read, and its report.
+    pub async fn learn(&self, helper: &Self, report: &str) {
+        let mut hands = self.0.hands.lock().await;
+        hands.learn(&mut *helper.0.hands.lock().await, report);
+    }
+
+    /// What the user asked for.
+    pub async fn request(&self) -> String {
+        self.0.hands.lock().await.request().to_owned()
+    }
+
+    /// Whatever these hands do ends with `cancel`.
+    pub fn go_until(&self, cancel: CancellationToken) {
+        self.0.job.lock().unwrap_or_else(PoisonError::into_inner).cancel = cancel;
+    }
+
+    fn with(hands: Hands, mut tools: Vec<Tool>, around: Around) -> Self {
+        let Around { platform, holds, boundary, watch, speech, crew } = around;
+        tools.push(steps_tool(&hands));
+        let reads = hands.specs().iter().filter(|s| hands.only_reads(&s.name)).map(|s| s.name.clone()).collect();
         tools.extend(hands.specs().iter().map(|s| tool(&s.name, &s.description, s.parameters.clone(), false)));
         let job = Mutex::new(Job {
             cancel: CancellationToken::new(),
@@ -294,7 +434,7 @@ thing for every slide, row or page, or filling in a form and sending it off.",
             speaking: watch::channel(false).1,
             added: watch::Sender::default(),
         });
-        Self(Arc::new(Inner { hands: tokio::sync::Mutex::new(hands), boundary, job, tools, watch, trouble: Mutex::default(), told: Mutex::default(), speech }))
+        Self(Arc::new(Inner { hands: tokio::sync::Mutex::new(hands), readers: Mutex::default(), platform, reads, holds, boundary, job, tools, watch, trouble: Mutex::default(), told: Mutex::default(), speech, crew }))
     }
 
     /// The user asks for something, and approves through `platform` where they
@@ -413,7 +553,7 @@ thing for every slide, row or page, or filling in a form and sending it off.",
     }
 
     /// What `text`, read off this Mac, may tell the brain.
-    async fn leaving(&self, text: &str) -> String {
+    pub(crate) async fn leaving(&self, text: &str) -> String {
         match self.0.boundary.conceal(text).await {
             Ok(t) => t,
             Err(e) => format!("Not shown: it could not be checked for personal data ({e})."),
@@ -459,13 +599,45 @@ thing for every slide, row or page, or filling in a form and sending it off.",
         }
     }
 
+    /// Runs a call that only reads beside whatever else is done. `None` if it
+    /// was not let run: the user may have to be asked, which is not for here.
+    async fn read(&self, name: &str, args: &Value, cancel: &CancellationToken) -> Option<Vec<ContentBlock>> {
+        let args = reveal(&self.0.boundary, args.clone());
+        self.0.watch.reads(describe(name, &args, &|_| None));
+        let free = self.0.readers.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        let mut reader = match free {
+            Some(r) => r,
+            None => self.0.hands.lock().await.beside(self.0.platform.clone(), Arc::new(Nobody)).await,
+        };
+        {
+            let mut hands = self.0.hands.lock().await;
+            hands.screen_read().await;
+            reader.stand_in_for(&hands);
+        }
+        let acted = reader.act(&ToolCall { id: "mcp".into(), name: name.to_owned(), arguments: args.to_string() }, cancel).await;
+        let ran = acted.went != Went::NotRun;
+        if ran {
+            self.0.hands.lock().await.learn(&mut reader, &acted.text);
+        }
+        self.0.readers.lock().unwrap_or_else(PoisonError::into_inner).push(reader);
+        if !ran {
+            return None;
+        }
+        // Pages were fetched from the public web, and hold nothing of the
+        // user's.
+        let text = if name.starts_with("web__") { acted.text } else { self.leaving(&acted.text).await };
+        Some(vec![ContentBlock::text(text)])
+    }
+
     pub(crate) async fn call(&self, name: &str, args: Value) -> Vec<ContentBlock> {
         let (cancel, ended, speaking, added) = {
             let job = self.0.job.lock().unwrap_or_else(PoisonError::into_inner);
             (job.cancel.clone(), job.ended.clone(), job.speaking.clone(), job.added.subscribe())
         };
+        let added_while = added.clone();
         // Looking changes nothing, so it need not wait.
-        let looks = matches!(name, LOOK | PICTURE | "more") || name.starts_with("web__");
+        let reads = self.0.reads.contains(name);
+        let looks = reads || matches!(name, LOOK | PICTURE | "more");
         if !looks && let Some(first) = hear_out(speaking, added, &cancel).await {
             return vec![ContentBlock::text(first)];
         }
@@ -481,6 +653,19 @@ thing for every slide, row or page, or filling in a form and sending it off.",
                 tracing::warn!(error = %format!("{e:#}"), "the voice is as asked for only until the next start");
             }
             return vec![ContentBlock::text("Your voice is different from your next sentence on. Say something short in it.")];
+        }
+        // Handing over is not itself an action, and need not wait for one.
+        if matches!(name, HELPER | STOP_HELPER) {
+            let text = |k: &str| args[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let says = match self.0.crew.as_ref().and_then(Weak::upgrade) {
+                None => "Not run: a helper has no helpers.".into(),
+                Some(c) if name == HELPER => c.hand_over(text("name").unwrap_or_default(), text("job").unwrap_or_default()).await,
+                Some(c) => c.stop(text("name")),
+            };
+            return vec![ContentBlock::text(says)];
+        }
+        if reads && let Some(answer) = self.read(name, &args, &cancel).await {
+            return answer;
         }
         let mut hands = tokio::select! {
             h = self.0.hands.lock() => h,
@@ -513,14 +698,39 @@ thing for every slide, row or page, or filling in a form and sending it off.",
             _ => {}
         }
         let args = reveal(&self.0.boundary, args);
-        let acted = if name == STEPS {
+        // The user may want something else while they use the mouse
+        // themselves, and must not have to stop first to be heard.
+        let this = cancel.child_token();
+        let calls = if name == STEPS {
             match steps(&args) {
-                Ok(calls) => hands.act_all(&calls, &cancel).await,
+                Ok(calls) => calls,
                 Err(e) => return vec![ContentBlock::text(e)],
             }
         } else {
-            hands.act(&ToolCall { id: "mcp".into(), name: name.to_owned(), arguments: args.to_string() }, &cancel).await
+            vec![ToolCall { id: "mcp".into(), name: name.to_owned(), arguments: args.to_string() }]
         };
+        let mut said = None;
+        let mut acted = {
+            let act = async { if name == STEPS { hands.act_all(&calls, &this).await } else { hands.act(&calls[0], &this).await } };
+            let spoken = spoken_to(self.0.holds.subscribe(), added_while);
+            tokio::pin!(act, spoken);
+            loop {
+                tokio::select! {
+                    a = &mut act => break a,
+                    w = &mut spoken, if said.is_none() => {
+                        said = Some(w);
+                        this.cancel();
+                    }
+                }
+            }
+        };
+        if let Some(w) = said.filter(|_| !cancel.is_cancelled()) {
+            acted.ended = None;
+            return vec![ContentBlock::text(format!(
+                "Not run, or not all of it: the user is using the mouse and keyboard, and added: \"{w}\" See to that. Leave the screen \
+to them until they are done; what needs no screen can go on."
+            ))];
+        }
         if let Some(o) = acted.ended {
             let _ = ended.send(o);
         }
@@ -621,6 +831,25 @@ mod tests {
         let many: Vec<String> = (0..100).map(|i| format!("Name{i}")).collect();
         assert_eq!(names(many.iter().map(String::as_str)).split(", ").count(), NAMES);
         assert_eq!(names([""].into_iter()), "");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_uses_the_mouse_is_heard_all_the_same() {
+        let (holds, added) = (watch::Sender::new(false), watch::Sender::<String>::default());
+        let second = Duration::from_secs(1);
+        let mut heard = Box::pin(spoken_to(holds.subscribe(), added.subscribe()));
+        added.send_replace("before".into());
+        assert!(tokio::time::timeout(second, &mut heard).await.is_err(), "an action that runs is not stopped by words");
+        holds.send_replace(true);
+        assert!(tokio::time::timeout(second, &mut heard).await.is_err(), "nor by what was said before it had to wait");
+        holds.send_replace(false);
+        assert!(tokio::time::timeout(second, &mut heard).await.is_err());
+        added.send_replace("while it ran on".into());
+        assert!(tokio::time::timeout(second, &mut heard).await.is_err());
+        holds.send_replace(true);
+        assert!(tokio::time::timeout(second, &mut heard).await.is_err());
+        added.send_replace("and look up breakfast".into());
+        assert_eq!(tokio::time::timeout(second, &mut heard).await.expect("heard"), "and look up breakfast");
     }
 
     #[tokio::test(start_paused = true)]

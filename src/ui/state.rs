@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use stoop_app::talk::{ConfirmKind, Speaker, TalkEvent};
+use stoop_app::talk::{ConfirmKind, NEWS, Speaker, TalkEvent};
 use stoop_core::agent::{Outcome, StopReason};
 
 /// What the user would say it is doing.
@@ -60,6 +60,8 @@ pub struct State {
     pub settled: bool,
     pub said: Vec<Said>,
     pub doing: String,
+    /// What helpers are at, beside the conversation.
+    pub beside: String,
     pub asking: Option<Asking>,
     pub problem: Option<String>,
     /// A short word about the listening itself.
@@ -95,6 +97,7 @@ impl State {
             settled: true,
             said: Vec::new(),
             doing: String::new(),
+            beside: String::new(),
             asking: None,
             problem: None,
             hint: "",
@@ -133,14 +136,14 @@ impl State {
     pub fn at_rest(&self) -> bool {
         match self.phase() {
             Phase::Off | Phase::Asleep => true,
-            Phase::Listening => self.heard.is_empty() && self.said.is_empty(),
+            Phase::Listening => self.heard.is_empty() && self.said.is_empty() && self.beside.is_empty(),
             _ => false,
         }
     }
 
     /// How long nothing has happened that was meant for it.
     pub fn quiet_for(&self, now: Instant) -> Duration {
-        if self.phase() == Phase::Listening { now.saturating_duration_since(self.last) } else { Duration::ZERO }
+        if self.phase() == Phase::Listening && self.beside.is_empty() { now.saturating_duration_since(self.last) } else { Duration::ZERO }
     }
 
     /// Whether it has been quiet for long enough to go to sleep, which it does
@@ -177,6 +180,14 @@ impl State {
 
     pub fn fail(&mut self, why: String, now: Instant) {
         *self = Self { problem: Some(why), ..Self::new(now) };
+    }
+
+    /// This is what helpers are at now.
+    pub fn is_beside(&mut self, what: String, now: Instant) {
+        if self.beside != what {
+            self.beside = what;
+            self.last = now;
+        }
     }
 
     /// A tool was used.
@@ -238,7 +249,7 @@ impl State {
                 self.doing.clear();
                 self.speaking = false;
                 // All of what it answers, where a pause had split it.
-                self.heard = instruction;
+                self.heard = if instruction == NEWS { String::new() } else { instruction };
                 self.settled = true;
             }
             TalkEvent::TaskProgress { text, spoken: true, .. } => {

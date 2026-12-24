@@ -23,6 +23,9 @@ const PRIVATE: &[&str] = &[
     "discord.com", "teams.microsoft.com", "icloud.com",
 ];
 
+/// The search of the web that comes with Copilot.
+const SEARCH: &str = "web_search";
+
 const INSTRUCTIONS: &str = "\
 You are a voice assistant that sees and operates this Mac. Everything you write is spoken aloud as you write it.
 
@@ -64,7 +67,9 @@ https://www.google.com/search?q=… searches. Do not go through the browser's ad
 - Use an app's own tools where it has them. Enter text and numbers with type_text, all at once, also where an app shows keys \
 to click: a calculator takes 64.5*0.18=
 - What is on the screen when you arrive may be left over from before. Do the work yourself, then read the result.
-- To look something up, use web__read with the page's address and what to find, without opening a browser.
+- Before you ask the user for something, see whether this Mac, what was said or the web can tell you. Ask only what they alone know.
+- To find something out, search with web_search; it needs no browser. A page whose address you know, or that a search gave you, \
+you read with web__read. Do not guess addresses.
 - Before you say it is done, check on the screen that every part of what was asked is there and right.
 - See after each action whether it did what you meant, such as whether the text is in the field you meant. If it did not, \
 find out why and go about it another way; never do the same again.
@@ -76,6 +81,19 @@ app. When only the user can settle it, tell them what you see and ask one clear 
 did not work.
 - That is for what fails. If a safety check or the user refuses an action, do not reach the same result another way: tell the \
 user.
+
+Several things at once:
+- You do one thing at a time, and while you do it you cannot talk. Helpers do other things beside you, each on its own: hand them \
+a job with helper. They use every tool that needs no screen. The screen is yours alone, so of several jobs that need it, do one \
+after the other.
+- Hand over what takes more than a few steps and needs no screen, above all when the user asks for several things, wants to go on \
+talking, or asks for something while you are in the middle of something else. What takes a step or two, do yourself.
+- Something new does not end what you are at. Hand over the one that needs no screen and finish the other; drop work only when \
+the user says so. What you put off, come back to by yourself.
+- What a helper is at comes with each message, and its report by itself. If the user asks how it is going, tell them what is said \
+there. Never say that something is going on in the background when no helper is at it.
+- When a report comes, tell the user what matters of it. If they wanted to see something, open it, unless they are busy with \
+what is on the screen now; then offer it.
 
 Private things:
 - [email-1] and the like stand for personal data that is not shown to you. The user hears and sees the real words in their \
@@ -232,7 +250,7 @@ impl Config {
     }
 
     fn definition(&self, hands: &str) -> String {
-        let tools: Vec<String> = std::iter::once(format!("{hands}/*")).chain(self.tools.iter().cloned()).collect();
+        let tools: Vec<String> = [format!("{hands}/*"), SEARCH.to_owned()].into_iter().chain(self.tools.iter().cloned()).collect();
         let tools = serde_json::Value::from(tools);
         format!("---\ndescription: Talks with the user and operates this Mac.\ntools: {tools}\ninclude-custom-instructions: false\n---\n{INSTRUCTIONS}\n")
     }
@@ -256,7 +274,7 @@ mod tests {
         let c: Config = toml::from_str("model = \"claude-haiku-5.5\"\ntools = [\"web\"]").expect("valid");
         assert_eq!((c.model.as_str(), c.effort.as_deref()), ("claude-haiku-5.5", Some("low")));
         assert!(["Messages", "Slack", "mail.google.com"].iter().all(|p| c.private.iter().any(|q| q == p)), "privacy stays on unless it is named");
-        assert!(c.definition("mac").contains("tools: [\"mac/*\",\"web\"]\n"));
+        assert!(c.definition("mac").contains("tools: [\"mac/*\",\"web_search\",\"web\"]\n"));
         assert!(toml::from_str::<Config>("privat = []").is_err(), "a misspelt setting is not passed over");
         let example: Config = toml::from_str(include_str!("../config.example.toml")).expect("the example is valid");
         assert!(example.voice_server().url.is_empty(), "nothing is sent anywhere unless it is set up");

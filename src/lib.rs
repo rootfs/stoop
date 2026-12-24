@@ -10,6 +10,7 @@ pub mod assistant;
 pub mod boundary;
 pub mod brain;
 pub mod config;
+pub mod crew;
 pub mod doing;
 pub mod hands;
 pub mod judge;

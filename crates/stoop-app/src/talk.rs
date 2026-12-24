@@ -95,6 +95,11 @@ pub trait Brain: Send + Sync {
     fn heard_only(&self, _heard: &str) {}
     /// Words of the next request that may well be others.
     fn doubtful(&self, _words: &[String]) {}
+    /// Whether it has something to tell that nobody asked for just now. It is
+    /// asked for with [`Request::News`] when nobody speaks and nothing goes on.
+    fn has_news(&self) -> bool {
+        false
+    }
 }
 
 /// One request, with what it needs.
@@ -807,7 +812,15 @@ impl RealtimeModel for Listener {
 pub enum Request {
     Spoken(SpokenRequest),
     Text(String),
+    /// The user said nothing: it is to tell what it has to tell.
+    News,
 }
+
+/// Stands for what the user said, of a task that they did not ask for.
+pub const NEWS: &str = "(news)";
+/// How often it is looked for news, and how long it has to be quiet first.
+const NEWS_LOOK: Duration = Duration::from_millis(250);
+const NEWS_QUIET: Duration = Duration::from_millis(1200);
 
 /// What tasks are run with.
 struct Tasks {
@@ -895,6 +908,8 @@ pub async fn run(
     // This turn began while it dozed, so it may begin with the wake phrase.
     let mut sleepy = false;
     let (called_tx, mut called_rx) = mpsc::unbounded_channel::<Called>();
+    let mut news = tokio::time::interval(NEWS_LOOK);
+    let mut quiet_since = tokio::time::Instant::now();
 
     'session: loop {
         let rt = Listener.connect(RealtimeConfig::default()).await.context("starting the voice session")?;
@@ -916,6 +931,17 @@ pub async fn run(
             tokio::select! {
                 () = cancel.cancelled() => break None,
                 r = &mut voice_task => break Some(r),
+                _ = news.tick() => {
+                    let busy = conductor.running.is_some() || announcing || !voiced.is_empty() || early.is_some() || *tasks.user_speaking.borrow();
+                    if busy {
+                        quiet_since = tokio::time::Instant::now();
+                    } else if quiet_since.elapsed() >= NEWS_QUIET && !dozing() && tasks.brain.has_news() {
+                        let _ = conductor.settle();
+                        if let Some(t) = conductor.start(NEWS.into(), Vec::new()) {
+                            launch(&tasks, t, Request::News);
+                        }
+                    }
+                }
                 Some(e) = vrx.recv() => match e {
                     VoiceEvent::UserSpeaking => {
                         turn += 1;
