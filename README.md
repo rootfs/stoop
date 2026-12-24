@@ -13,6 +13,12 @@ A native macOS voice assistant: full-duplex speech, computer use and MCP, with C
 
 <p align="center"><img src="assets/demo.webp" width="720" alt="The Stoop panel: it listens, looks at the screen, answers a question about tomorrow's calendar, and asks before it sends or pays"></p>
 
+> [!WARNING]
+> **Stoop is a personal research project, not a product, and is not affiliated with or endorsed by any company.** It lets an
+> AI model use your Mac. It can make mistakes that cannot be undone, send what is on your screen to GitHub Copilot, and use up
+> your Copilot plan. It comes as is, with no warranty and no support, and you use it at your own risk.
+> **[Read all of the risks](DISCLAIMER.md) before you install it.**
+
 ## Copilot is the brain, Stoop is the body
 
 Stoop is inspired by [OpenAI's Skydive](https://openai.com/index/meet-skydive/), which lets you talk to your Mac and watch it
@@ -54,14 +60,23 @@ No agent framework, no API keys, no second subscription: two open protocols,
 
 Apple silicon, macOS 14 or later, about 6 GB of free memory for speech.
 
-1. Get the `.dmg` from [Releases](https://github.com/rootfs/stoop/releases) and drag Stoop to Applications.
-2. Install [Copilot CLI](https://github.com/github/copilot-cli), run `copilot`, and sign in with `/login`.
-3. Open Stoop, grant what it asks for, and press **⌥Space**. For a wake phrase, choose *Set Up “Hey Stoop”…* in its menu.
+1. With [Homebrew](https://brew.sh), which brings [Copilot CLI](https://github.com/github/copilot-cli) along:
+
+   ```sh
+   brew install --cask rootfs/tap/stoop
+   ```
+
+   If you have Copilot CLI from npm, Homebrew stops there: run `npm uninstall -g @github/copilot` first.
+
+   Or get the `.dmg` from [Releases](https://github.com/rootfs/stoop/releases), drag Stoop to Applications, and install Copilot CLI yourself.
+2. Run `copilot`, and sign in with `/login`. It needs a Copilot plan.
+3. Open Stoop, read the notice, grant what it asks for, and press **⌥Space**. For a wake phrase, choose *Set Up “Hey Stoop”…* in its menu.
 
 There is nothing else to install. The first start downloads the models that hear and speak (5.5 GB); until they are there,
 Stoop makes do with the plain voice and the dictation of macOS.
 
-If macOS cannot check the app, allow it once under System Settings → Privacy & Security → Open Anyway.
+Apple has not checked this app, so macOS stops its first start. If you trust it, allow it under System Settings → Privacy &
+Security → Open Anyway; if not, [build it yourself](#configure-and-build).
 
 ## Private and safe
 
@@ -107,4 +122,5 @@ Stoop hears and speaks with the first of these that works; the setting `speech` 
 ## License
 
 [Apache 2.0](LICENSE); the crates under [vendor](vendor) are from [OminiX-MLX](https://github.com/OminiX-ai/OminiX-MLX),
-MIT or Apache 2.0. Stoop is an independent project, not affiliated with GitHub, OpenAI or Apple. A *stoop* is a falcon's dive.
+MIT or Apache 2.0. The licences of all that is built in are in the app, under *Risks and Licenses…* in its menu. No warranty and
+no liability: see the [disclaimer](DISCLAIMER.md). A *stoop* is a falcon's dive.

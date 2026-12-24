@@ -57,6 +57,7 @@ app="$root/target/packager/Stoop.app"
 # so it finds a link.
 cp "$root/target/release/mlx.metallib" "$app/Contents/Resources/"
 ln -sf ../Resources/mlx.metallib "$app/Contents/MacOS/mlx.metallib"
+"$root/scripts/legal.sh" "$app" "$root/target/release"
 codesign --force --options runtime --timestamp=none \
   --entitlements "$root/macos/entitlements.plist" \
   --sign "$identity" "$app"

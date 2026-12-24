@@ -6,6 +6,7 @@
 #![allow(unsafe_code)]
 
 mod marks;
+mod notice;
 mod orb;
 mod panel;
 pub mod session;
@@ -29,7 +30,7 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSSound, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength, NSWorkspace,
 };
-use objc2_foundation::{NSData, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSURL, ns_string};
+use objc2_foundation::{NSBundle, NSData, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSURL, ns_string};
 use stoop_app::talk::TalkEvent;
 use stoop_core::safety::Checks;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -270,6 +271,14 @@ define_class!(
                 Err(e) => tracing::warn!(error = %e, "no settings to open"),
             }
         }
+        #[unsafe(method(risks:))]
+        fn risks(&self, _s: Option<&AnyObject>) {
+            let inside = NSBundle::mainBundle().resourceURL().and_then(|r| r.URLByAppendingPathComponent(ns_string!("Legal")));
+            let there = inside.filter(|u| u.checkResourceIsReachableAndReturnError().is_ok());
+            if let Some(url) = there.or_else(|| NSURL::URLWithString(ns_string!("https://github.com/rootfs/stoop/blob/main/DISCLAIMER.md"))) {
+                NSWorkspace::sharedWorkspace().openURL(&url);
+            }
+        }
         #[unsafe(method(safety:))]
         fn safety(&self, sender: Option<&NSMenuItem>) {
             let Some(item) = sender else { return };
@@ -382,6 +391,7 @@ fn menu(mtm: MainThreadMarker, app: &Rc<App>, safety: Checks) -> (Retained<NSMen
     menu.addItem(&holder);
     add("Set Up “Hey Stoop”…", sel!(learn:), "");
     add("Settings…", sel!(settings:), "");
+    add("Risks and Licenses…", sel!(risks:), "");
     add("Quit Stoop", sel!(quit:), "");
     (menu, target)
 }
@@ -474,6 +484,9 @@ pub fn show(w: Wires, sleep_after: Option<Duration>, safety: Checks, hot_key: bo
 
 /// The app: the panel with a conversation behind it.
 pub fn run(config: Config) -> Result<()> {
+    if !notice::accepted(MainThreadMarker::new().context("the app has to start on the main thread")?)? {
+        return Ok(());
+    }
     let (event_tx, events) = unbounded_channel();
     let (commands, command_rx) = unbounded_channel();
     let (doing_tx, doing) = unbounded_channel();

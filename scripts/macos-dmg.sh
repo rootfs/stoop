@@ -28,6 +28,7 @@ lipo -archs "$app/Contents/MacOS/stoop" | grep -x "arm64 *" || { echo "not built
 # so it finds a link.
 cp "$root/target/$CARGO_BUILD_TARGET/release/mlx.metallib" "$app/Contents/Resources/"
 ln -sf ../Resources/mlx.metallib "$app/Contents/MacOS/mlx.metallib"
+"$root/scripts/legal.sh" "$app" "$root/target/$CARGO_BUILD_TARGET/release"
 stamp=--timestamp
 [[ "$identity" == - ]] && stamp=--timestamp=none
 codesign --force --options runtime "$stamp" --entitlements "$root/macos/entitlements.plist" --sign "$identity" "$app"
@@ -41,6 +42,7 @@ rm -rf "$out"
 mkdir -p "$out"
 ditto "$app" "$stage/Stoop.app"
 ln -s /Applications "$stage/Applications"
+cp "$root/DISCLAIMER.md" "$stage/Read before use.txt"
 hdiutil create -quiet -volname Stoop -srcfolder "$stage" -fs HFS+ -format UDZO "$out/$name"
 
 if [[ "$identity" != - ]]; then

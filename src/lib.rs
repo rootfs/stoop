@@ -15,6 +15,7 @@ pub mod doing;
 pub mod hands;
 pub mod judge;
 pub mod level;
+pub mod notice;
 pub mod path;
 pub mod shorter;
 pub mod told;

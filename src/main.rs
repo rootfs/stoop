@@ -125,6 +125,9 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         None => stoop::ui::run(Config::load()?),
         Some(c) => {
+            if !matches!(c, Command::Permissions { .. }) {
+                stoop::notice::ask_in_terminal()?;
+            }
             // The voice of macOS needs the main thread to itself.
             let work = std::thread::spawn(|| tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(c)));
             stoop_app::speech::main_loop(|| work.is_finished());
