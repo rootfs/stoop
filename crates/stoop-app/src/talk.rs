@@ -657,7 +657,7 @@ impl Platform for TalkPlatform {
 // ------------------------------------------------------------ helpers
 
 /// Each engine knows its own model.
-fn voice(name: &str, style: &str) -> Voice {
+pub fn voice(name: &str, style: &str) -> Voice {
     Voice { model: String::new(), voice: Some(name.to_owned()), language: String::new(), expressive_tags: false, style: style.to_owned(), tone: String::new() }
 }
 

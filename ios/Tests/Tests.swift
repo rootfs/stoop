@@ -22,6 +22,8 @@ final class Tests: XCTestCase {
         XCTAssertEqual(Told(line: #"{"allow":{"id":3,"what":"send it","seconds":60}}"#), .allow(id: 3, what: "send it"))
         XCTAssertEqual(Told(line: #"{"end":"stopped","why":"You did not allow it."}"#), .stopped("You did not allow it."))
         XCTAssertEqual(Told(line: #"{"end":"done"}"#), .done)
+        XCTAssertEqual(Told(line: #"{"voice":{"text":"Hi","wav":"AAE="}}"#), .voice("Hi", Data([0, 1])))
+        XCTAssertEqual(Told(line: #"{"voice":{"text":"Hi","wav":null}}"#), .voice("Hi", nil))
         XCTAssertNil(Told(line: "{}"))
         XCTAssertNil(Told(line: "<html>"))
     }
@@ -77,10 +79,18 @@ final class Tests: XCTestCase {
         let picture = try env["STOOP_PICTURE"].map { try XCTUnwrap(Picture.ready(Data(contentsOf: URL(filePath: $0)))) }
         var said: [String] = [], end: Told?
         let start = Date()
-        for try await t in Line.ask(mac, env["STOOP_QUESTION"] ?? "What is 17 times 23?", picture: picture) {
-            if case .said(let s) = t { said.append(s) }
-            end = t
+        var sound = 0
+        for try await t in Line.ask(mac, env["STOOP_QUESTION"] ?? "What is 17 times 23?", picture: picture, aloud: true) {
+            switch t {
+            case .said(let s): said.append(s)
+            case .voice(_, let d): sound += d?.count ?? 0
+            case .done, .stopped:
+                end = t
+                print("done after \(Date().timeIntervalSince(start)) s")
+            default: break
+            }
         }
+        XCTAssertGreaterThan(sound, 50_000, "the Mac says it")
         print("answered in \(Date().timeIntervalSince(start)) s: \(said.joined(separator: " "))")
         XCTAssertEqual(end, .done)
         XCTAssertTrue(said.joined(separator: " ").contains(env["STOOP_ANSWER"] ?? "391"), "\(said)")

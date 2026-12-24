@@ -37,7 +37,8 @@ struct ConversationView: View {
             } message: { Text("To use it again you need a new code from the Mac. On the Mac, stoop phone --forget lets no phone in any more.") }
         }
         .onAppear {
-            conversation.onSaid = { voice.say($0) }
+            conversation.aloud = { voice.speaks }
+            conversation.onVoice = { voice.say($0, $1) }
             voice.onHeard = { conversation.ask($0) }
         }
         .onChange(of: chosen) {

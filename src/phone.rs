@@ -30,7 +30,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use futures::StreamExt;
 use stoop_core::agent::Steer;
+use stoop_core::model::{TextToSpeech, Voice};
 use stoop_app::talk::{Brain, Job, Request as Asked};
 use stoop_core::agent::{AgentEvent, AgentUi, CountdownEnd, Outcome, StopReason};
 use stoop_platform::Platform;
@@ -171,8 +173,55 @@ fn hosts(only: Option<IpAddr>) -> Vec<String> {
     all
 }
 
+/// Says sentences one after the other, in the voice this Mac has.
+#[derive(Clone)]
+pub struct Mouth {
+    pub tts: Arc<dyn TextToSpeech>,
+    pub voice: Voice,
+}
+
+impl std::fmt::Debug for Mouth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mouth").field("voice", &self.voice).finish_non_exhaustive()
+    }
+}
+
+impl Mouth {
+    /// The sound of a sentence, as a WAV file.
+    async fn say(&self, sentence: &str, cancel: &CancellationToken) -> Result<Vec<u8>> {
+        let (tone, text) = stoop_speech::voice::tone(sentence);
+        let voice = Voice { tone: tone.to_owned(), ..self.voice.clone() };
+        let mut sound = self.tts.speak(text, &voice, cancel.clone()).await?;
+        let (mut rate, mut all) = (24_000, Vec::new());
+        while let Some(p) = sound.next().await {
+            let p = p?;
+            rate = p.sample_rate;
+            all.extend(p.samples);
+        }
+        anyhow::ensure!(!all.is_empty() && !cancel.is_cancelled(), "no sound");
+        Ok(wav(rate, &all))
+    }
+}
+
+fn wav(rate: u32, samples: &[f32]) -> Vec<u8> {
+    let len = u32::try_from(samples.len() * 2).unwrap_or(u32::MAX - 36);
+    let mut w = Vec::with_capacity(44 + samples.len() * 2);
+    w.extend(b"RIFF");
+    w.extend((36 + len).to_le_bytes());
+    w.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    w.extend(rate.to_le_bytes());
+    w.extend((rate * 2).to_le_bytes());
+    w.extend(b"\x02\0\x10\0data");
+    w.extend(len.to_le_bytes());
+    #[allow(clippy::cast_possible_truncation)]
+    w.extend(samples.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()));
+    w
+}
+
 /// What the brain says and does, sent to the phone as it happens.
 struct Screen {
+    /// What is still to be said aloud, if the phone wants to hear it.
+    aloud: Option<mpsc::UnboundedSender<String>>,
     out: mpsc::UnboundedSender<serde_json::Value>,
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<bool>>>>,
     next: Arc<AtomicU64>,
@@ -188,6 +237,9 @@ impl Screen {
 impl AgentUi for Screen {
     async fn say(&self, text: &str) {
         self.tell(json!({ "said": stoop_speech::voice::tone(text).1 }));
+        if let Some(a) = &self.aloud {
+            let _ = a.send(text.to_owned());
+        }
     }
 
     async fn countdown(&self, summary: &str, _: u32, cancel: CancellationToken) -> CountdownEnd {
@@ -254,6 +306,7 @@ impl Worker {
 #[derive(Clone)]
 struct Door {
     known: Arc<Known>,
+    mouth: Option<Mouth>,
     worker: Worker,
     platform: Arc<dyn Platform>,
     busy: Arc<tokio::sync::Mutex<()>>,
@@ -272,6 +325,9 @@ struct Ask {
     text: String,
     /// A PNG or JPEG, in base64.
     picture: Option<String>,
+    /// Whether to send the sound of what is said.
+    #[serde(default)]
+    aloud: bool,
 }
 
 #[derive(Deserialize)]
@@ -342,15 +398,34 @@ async fn ask(State(d): State<Door>, Json(a): Json<Ask>) -> Result<Response, Refu
     };
     let (out, mut lines) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
-    let ui = Arc::new(Screen { out: out.clone(), waiting: d.waiting.clone(), next: d.next.clone() });
+    let (to_say, mut sentences) = mpsc::unbounded_channel::<String>();
+    let mouth = d.mouth.clone().filter(|_| a.aloud);
+    let ui = Arc::new(Screen { aloud: mouth.is_some().then(|| to_say.clone()), out: out.clone(), waiting: d.waiting.clone(), next: d.next.clone() });
+    let (speaks, hushed) = (out.clone(), cancel.clone());
+    let speaking = tokio::spawn(async move {
+        let Some(mouth) = mouth else { return };
+        // An empty one is the last.
+        while let Some(s) = sentences.recv().await.filter(|s| !s.is_empty()) {
+            let sound = mouth.say(&s, &hushed).await;
+            if let Err(e) = &sound {
+                tracing::warn!(error = %format!("{e:#}"), "the phone has to say it by itself");
+            }
+            // Without a sound the phone says it in its own voice.
+            let _ = speaks.send(json!({ "voice": { "text": stoop_speech::voice::tone(&s).1, "wav": sound.ok().map(|w| BASE64.encode(w)) } }));
+        }
+    });
     let job_cancel = cancel.clone();
     tokio::spawn(async move {
-        let _turn = turn;
         let job = |request| {
             let (tx, steer) = mpsc::unbounded_channel();
             (tx, Job { request, steer, cancel: job_cancel.clone(), went_on: Arc::default(), user_speaking: watch::channel(false).1, platform: d.platform.clone(), ui: ui.clone() })
         };
         let _ = out.send(ending(&d.worker.run(request, job, &job_cancel).await));
+        // Another can be asked for while the rest is still said.
+        drop(turn);
+        let _ = to_say.send(String::new());
+        let _ = speaking.await;
+        let _ = out.send(json!({ "bye": true }));
     });
     let gone = cancel.drop_guard();
     let told = async_stream::stream! {
@@ -365,7 +440,7 @@ async fn ask(State(d): State<Door>, Json(a): Json<Ask>) -> Result<Response, Refu
                 },
                 _ = tick.tick() => json!({}),
             };
-            let last = line.get("end").is_some();
+            let last = line.get("bye").is_some();
             yield Ok::<_, std::convert::Infallible>(Bytes::from(format!("{line}\n")));
             // The brain keeps the way to say more.
             if last {
@@ -417,7 +492,7 @@ impl Open {
     }
 }
 
-pub async fn open(known: Known, listen: SocketAddr, worker: Worker, platform: Arc<dyn Platform>) -> Result<Open> {
+pub async fn open(known: Known, listen: SocketAddr, worker: Worker, mouth: Option<Mouth>, platform: Arc<dyn Platform>) -> Result<Open> {
     let known = Arc::new(known);
     let (cert, key) = known.certificate()?;
     let certificate = digest(&cert);
@@ -425,7 +500,7 @@ pub async fn open(known: Known, listen: SocketAddr, worker: Worker, platform: Ar
     let listener = std::net::TcpListener::bind(listen).with_context(|| format!("opening {listen}"))?;
     listener.set_nonblocking(true)?;
     let at = listener.local_addr()?;
-    let door = Door { known: known.clone(), worker, platform, busy: Arc::default(), waiting: Arc::default(), next: Arc::new(AtomicU64::new(1)) };
+    let door = Door { known: known.clone(), mouth, worker, platform, busy: Arc::default(), waiting: Arc::default(), next: Arc::new(AtomicU64::new(1)) };
     let handle = axum_server::Handle::new();
     let server = axum_server::from_tcp_rustls(listener, tls)?.handle(handle.clone());
     tokio::spawn(async move {
@@ -490,6 +565,17 @@ mod tests {
         }
     }
 
+    /// Has a sound for all but "mute".
+    struct Beep;
+
+    #[async_trait]
+    impl TextToSpeech for Beep {
+        async fn speak(&self, text: &str, _: &Voice, _: CancellationToken) -> stoop_core::model::ModelResult<futures::stream::BoxStream<'static, stoop_core::model::ModelResult<stoop_core::model::Pcm>>> {
+            let sounds = if text == "mute" { vec![] } else { vec![Ok(stoop_core::model::Pcm { sample_rate: 24_000, samples: vec![0.5; 240] })] };
+            Ok(futures::stream::iter(sounds).boxed())
+        }
+    }
+
     /// Says back what it is asked, sends if it may, or works until stopped.
     #[derive(Default)]
     struct Echo {
@@ -543,7 +629,7 @@ mod tests {
         let brain = Arc::new(Echo::default());
         let stopped = brain.stopped.clone();
         let worker = Worker { brain, helpers: Arc::new(|| false), stop_helpers: Arc::new(|| {}) };
-        let door = open(Known::in_folder(folder.clone()).unwrap(), ([127, 0, 0, 1], 0).into(), worker, Arc::new(Nothing)).await.unwrap();
+        let door = open(Known::in_folder(folder.clone()).unwrap(), ([127, 0, 0, 1], 0).into(), worker, Some(Mouth { tts: Arc::new(Beep), voice: Voice { model: String::new(), voice: None, language: String::new(), expressive_tags: false, style: String::new(), tone: String::new() } }), Arc::new(Nothing)).await.unwrap();
         let http = reqwest::Client::builder().tls_danger_accept_invalid_certs(true).tls_info(true).build().unwrap();
         Rig { door, http, stopped, folder }
     }
@@ -621,6 +707,19 @@ mod tests {
             let rest = answer.text().await.unwrap();
             assert!(rest.contains(end), "{rest}");
         }
+    }
+
+    #[tokio::test]
+    async fn what_is_said_can_be_heard_too_or_the_phone_says_it_itself() {
+        let r = rig("aloud").await;
+        let key = r.key().await;
+        assert!(!r.told(&key, json!({ "text": "hello" })).await.contains("voice"), "it did not ask for it");
+        let told = r.told(&key, json!({ "text": "hello", "aloud": true })).await;
+        let voice = told.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).find(|l| l.get("voice").is_some()).unwrap();
+        let sound = BASE64.decode(voice["voice"]["wav"].as_str().unwrap()).unwrap();
+        assert_eq!((voice["voice"]["text"].as_str(), sound.len(), &sound[..4], &sound[24..28]), (Some("hello"), 44 + 480, b"RIFF".as_slice(), 24_000u32.to_le_bytes().as_slice()));
+        assert!(told.trim_end().ends_with(r#"{"bye":true}"#));
+        assert!(r.told(&key, json!({ "text": "mute", "aloud": true })).await.contains(r#"{"voice":{"text":"mute","wav":null}}"#));
     }
 
     /// A Mac that only says things back, to try the app on: "send" asks for a

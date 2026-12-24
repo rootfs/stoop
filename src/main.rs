@@ -234,6 +234,7 @@ async fn serve_phone(pair: bool, forget: bool, listen: std::net::SocketAddr, mut
     }
     let (stack, boundary) = prepare(&config).await?;
     let platform = stack.platform.clone();
+    let mouth = stoop::phone::Mouth { tts: Arc::new(stack.speech.speaking.clone()), voice: stoop_app::talk::voice(&config.voice, &config.voice_style) };
     let watch = Arc::new(stoop::doing::Watch::default());
     let assistant = Arc::new(Assistant::new(stack, config, boundary).watched(watch.clone()));
     assistant.warm_up(platform.clone()).await?;
@@ -244,7 +245,7 @@ async fn serve_phone(pair: bool, forget: bool, listen: std::net::SocketAddr, mut
         stop_helpers: Arc::new(move || stop.stop_helpers()),
     };
     let first = known.names().is_empty();
-    let door = stoop::phone::open(known, listen, worker, platform).await?;
+    let door = stoop::phone::open(known, listen, worker, Some(mouth), platform).await?;
     if pair || first {
         let link = door.invite();
         println!("{}\nPoint the camera of your iPhone at this, with the Stoop app installed. It lets in one phone and is good for 5 minutes.\nAnyone who has it can use this Mac, so do not share it. As a link:\n{link}\n", stoop::phone::square(&link)?);

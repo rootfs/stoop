@@ -14,12 +14,15 @@ final class Voice: NSObject {
     var speaks = UserDefaults.standard.object(forKey: "speaks") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(speaks, forKey: "speaks")
-            if !speaks { mouth.stopSpeaking(at: .immediate) }
+            if !speaks { hush() }
         }
     }
     var onHeard: (String) -> Void = { _ in }
 
+    /// The phone's own voice, for when the Mac has none.
     private let mouth = AVSpeechSynthesizer()
+    private var player: AVAudioPlayer?
+    private var sounds: [(String, Data?)] = []
     private let engine = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
@@ -28,8 +31,13 @@ final class Voice: NSObject {
     private static let pause = Duration.milliseconds(1500)
     private static let patience = Duration.seconds(8)
 
+    override init() {
+        super.init()
+        mouth.delegate = self
+    }
+
     func listen() {
-        mouth.stopSpeaking(at: .immediate)
+        hush()
         trouble = nil
         Task {
             guard await withCheckedContinuation({ c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0 == .authorized) } }),
@@ -95,7 +103,7 @@ final class Voice: NSObject {
 
     func stop() {
         quiet?.cancel()
-        mouth.stopSpeaking(at: .immediate)
+        hush()
         guard listening else { return }
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
@@ -105,9 +113,31 @@ final class Voice: NSObject {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    func say(_ sentence: String) {
+    private func hush() {
+        sounds = []
+        player?.stop()
+        player = nil
+        mouth.stopSpeaking(at: .immediate)
+    }
+
+    /// Says it after what is still to be said.
+    func say(_ sentence: String, _ sound: Data?) {
         guard speaks, !listening else { return }
+        sounds.append((sentence, sound))
+        if player == nil, !mouth.isSpeaking { next() }
+    }
+
+    private func next() {
+        player = nil
+        guard !sounds.isEmpty else { return }
+        let (sentence, sound) = sounds.removeFirst()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: .duckOthers)
+        if let sound, let p = try? AVAudioPlayer(data: sound) {
+            p.delegate = self
+            player = p
+            if p.play() { return }
+            player = nil
+        }
         let u = AVSpeechUtterance(string: sentence)
         if let l = NLLanguageRecognizer.dominantLanguage(for: sentence)?.rawValue, !Locale.current.identifier.hasPrefix(l) { u.voice = Self.voice(l) }
         mouth.speak(u)
@@ -115,5 +145,16 @@ final class Voice: NSObject {
 
     private static func voice(_ language: String) -> AVSpeechSynthesisVoice? {
         AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix(String(language.prefix(2))) }.max { $0.quality.rawValue < $1.quality.rawValue }
+    }
+}
+
+extension Voice: AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate {
+    nonisolated func audioPlayerDidFinishPlaying(_ p: AVAudioPlayer, successfully _: Bool) {
+        let done = ObjectIdentifier(p)
+        Task { @MainActor in if self.player.map(ObjectIdentifier.init) == done { self.next() } }
+    }
+
+    nonisolated func speechSynthesizer(_: AVSpeechSynthesizer, didFinish _: AVSpeechUtterance) {
+        Task { @MainActor in if self.player == nil { self.next() } }
     }
 }

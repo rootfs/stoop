@@ -20,9 +20,11 @@ final class Conversation {
     private(set) var risk: Risk?
     var picture: Data?
     var mac: Mac? = Keep.mac()
-    /// Hears each sentence as it comes.
-    var onSaid: (String) -> Void = { _ in }
+    /// Whether the answers are wanted aloud, and who says them.
+    var aloud: () -> Bool = { false }
+    var onVoice: (String, Data?) -> Void = { _, _ in }
     private var turn: Task<Void, Never>?
+    private var number = 0
 
     func note(_ text: String) { entries.append(Entry(who: .note, text: text)) }
 
@@ -33,33 +35,39 @@ final class Conversation {
         entries.append(Entry(who: .you, text: text, picture: picture))
         let sent = picture
         (picture, working, doing) = (nil, true, nil)
-        turn = Task {
+        // The last answer may still be spoken.
+        turn?.cancel()
+        number += 1
+        turn = Task { [number] in
+            var why: String?
             do {
-                for try await t in Line.ask(mac, text, picture: sent) { hear(t) }
-                // A stream that is given up ends without an error.
-                if Task.isCancelled { note("Stopped.") }
-            } catch is CancellationError {
-                note("Stopped.")
+                for try await t in Line.ask(mac, text, picture: sent, aloud: aloud()) where number == self.number { hear(t) }
             } catch {
-                note(error.localizedDescription)
+                why = Task.isCancelled ? nil : error.localizedDescription
             }
-            (working, doing, risk) = (false, nil, nil)
+            guard number == self.number, working else { return }
+            end(why ?? "Stopped.")
         }
     }
 
     func stop() { turn?.cancel() }
 
+    private func end(_ why: String?) {
+        if let why { note(why) }
+        (working, doing, risk) = (false, nil, nil)
+    }
+
     private func hear(_ t: Told) {
         switch t {
         case .said(let s):
             if entries.last?.who == .stoop { entries[entries.count - 1].text += " " + s } else { entries.append(Entry(who: .stoop, text: s)) }
-            onSaid(s)
+        case .voice(let s, let sound): onVoice(s, sound)
         case .doing(let d): doing = d
         case .blocked(let why): note("Blocked: \(why)")
         case .allow(let id, let what): risk = Risk(id: id, what: what)
         case .settled(let id): if risk?.id == id { risk = nil }
-        case .stopped(let why): note(why)
-        case .done: break
+        case .stopped(let why): end(why)
+        case .done: end(nil)
         }
     }
 

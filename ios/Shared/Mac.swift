@@ -34,6 +34,8 @@ struct Invitation: Equatable {
 /// What the Mac tells while it works.
 enum Told: Equatable {
     case said(String)
+    /// How that sounds in the Mac's voice, if it could say it.
+    case voice(String, Data?)
     case doing(String)
     case blocked(String)
     /// It wants to do this, and waits for a tap.
@@ -47,6 +49,8 @@ enum Told: Equatable {
         guard let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return nil }
         if let t = o["said"] as? String {
             self = .said(t)
+        } else if let v = o["voice"] as? [String: Any], let t = v["text"] as? String {
+            self = .voice(t, (v["wav"] as? String).flatMap { Data(base64Encoded: $0) })
         } else if let t = o["doing"] as? String {
             self = .doing(t)
         } else if let t = o["blocked"] as? String {
@@ -157,14 +161,16 @@ final class Line: NSObject, URLSessionDelegate {
 
     /// Asks the Mac, and tells what comes back as it comes. The Mac stops when
     /// the one who reads this does.
-    static func ask(_ mac: Mac, _ text: String, picture: Data?) -> AsyncThrowingStream<Told, Error> {
+    static func ask(_ mac: Mac, _ text: String, picture: Data?, aloud: Bool = false) -> AsyncThrowingStream<Told, Error> {
         AsyncThrowingStream { out in
             let work = Task {
                 let line = Line(certificate: mac.certificate)
                 defer { line.close() }
+                // What still comes after the end is only how it sounds.
+                var ended = false
                 do {
                     let host = try await line.reach(mac.hosts, mac.port)
-                    var body: [String: Any] = ["text": text]
+                    var body: [String: Any] = ["text": text, "aloud": aloud]
                     if let picture { body["picture"] = picture.base64EncodedString() }
                     let (bytes, r) = try await line.session.bytes(for: line.request(host, mac.port, "/v1/ask", key: mac.key, body: body))
                     if (r as? HTTPURLResponse)?.statusCode != 200 {
@@ -176,11 +182,14 @@ final class Line: NSObject, URLSessionDelegate {
                         guard let told = Told(line: l) else { continue }
                         out.yield(told)
                         switch told {
-                        case .done, .stopped: return out.finish()
+                        case .done, .stopped: ended = true
                         default: break
                         }
                     }
-                    throw Trouble.lost
+                    if !ended { throw Trouble.lost }
+                    out.finish()
+                } catch _ where ended {
+                    out.finish()
                 } catch let e as Trouble {
                     out.finish(throwing: e)
                 } catch {
