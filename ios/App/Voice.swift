@@ -105,8 +105,11 @@ final class Voice: NSObject {
         quiet?.cancel()
         hush()
         guard listening else { return }
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
+        // Even to ask for the microphone opens it.
+        if engine.isRunning {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+        }
         request?.endAudio()
         task?.cancel()
         (request, task, heard, listening) = (nil, nil, "", false)
