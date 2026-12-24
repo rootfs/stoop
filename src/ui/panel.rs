@@ -53,7 +53,7 @@ define_class!(
     #[unsafe(super(NSPanel))]
     #[thread_kind = MainThreadOnly]
     #[name = "StoopPanel"]
-    struct Window;
+    pub(super) struct Window;
 
     impl Window {
         #[unsafe(method(canBecomeKeyWindow))]
@@ -243,31 +243,38 @@ fn fit(l: &NSTextField, width: CGFloat) -> CGSize {
     CGSize { width: s.width.min(width).ceil(), height: s.height.ceil() }
 }
 
+/// A clear window above the others, which clicks go through and which never
+/// takes the keyboard.
+pub(super) fn floating(mtm: MainThreadMarker, rect: CGRect) -> Retained<Window> {
+    let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+    // SAFETY: NSPanel's designated initialiser; ownership stays with us
+    // since it is told not to release itself when closed.
+    let window: Retained<Window> = unsafe {
+        let w = Window::alloc(mtm).set_ivars(());
+        let w: Retained<Window> =
+            msg_send![super(w), initWithContentRect: rect, styleMask: style, backing: NSBackingStoreType::Buffered, defer: false];
+        w.setReleasedWhenClosed(false);
+        w
+    };
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::clearColor()));
+    window.setHasShadow(false);
+    window.setLevel(NSStatusWindowLevel);
+    window.setHidesOnDeactivate(false);
+    window.setIgnoresMouseEvents(true);
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    window
+}
+
 impl Panel {
     pub fn new(mtm: MainThreadMarker, on: OnAsk) -> Self {
-        let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         let rect = CGRect { origin: CGPoint::ZERO, size: WINDOW };
-        // SAFETY: NSPanel's designated initialiser; ownership stays with us
-        // since it is told not to release itself when closed.
-        let window: Retained<Window> = unsafe {
-            let w = Window::alloc(mtm).set_ivars(());
-            let w: Retained<Window> =
-                msg_send![super(w), initWithContentRect: rect, styleMask: style, backing: NSBackingStoreType::Buffered, defer: false];
-            w.setReleasedWhenClosed(false);
-            w
-        };
-        window.setOpaque(false);
-        window.setBackgroundColor(Some(&NSColor::clearColor()));
-        window.setHasShadow(false);
-        window.setLevel(NSStatusWindowLevel);
-        window.setHidesOnDeactivate(false);
-        window.setIgnoresMouseEvents(true);
-        window.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
+        let window = floating(mtm, rect);
         window.setTitle(ns_string!("Stoop"));
         let scale = NSScreen::mainScreen(mtm).map_or(2.0, |s| s.backingScaleFactor());
 
@@ -613,6 +620,7 @@ fn line(s: &State) -> String {
         Phase::Failed => "Click the orb to try again".into(),
         Phase::Hearing | Phase::Starting => String::new(),
         Phase::Listening if !s.hint.is_empty() => s.hint.into(),
+        Phase::Listening if !s.beside.is_empty() => s.beside.clone(),
         Phase::Thinking if s.doing.is_empty() && s.said.is_empty() => "Thinking…".into(),
         _ => s.doing.clone(),
     }

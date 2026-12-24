@@ -14,6 +14,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   build:
     # Intel Macs, which build for Apple silicon just as well and are seldom
     # all taken: a job that waits too long for a Mac is dropped.
@@ -31,9 +34,6 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --no-self-update --target aarch64-apple-darwin && rustup default stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      # The rest needs ONNX Runtime for the Mac it runs on, not the one it is for.
-      - run: cargo test --locked -p stoop-core -p stoop-platform -p stoop-web -p stoop-mcp --lib
 
       # With a Developer ID certificate among the repository's secrets, the
       # app is signed and notarized; without, it is signed ad hoc.
@@ -76,7 +76,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [test, build]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:

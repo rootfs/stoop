@@ -37,11 +37,25 @@ pub struct Server {
     pub models: Vec<Served>,
 }
 
+/// Most servers, OpenAI's among them, only tell the names of their models.
+fn by_name(id: &str) -> Kind {
+    let id = id.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| id.contains(w));
+    if has(&["whisper", "transcribe", "asr", "stt", "parakeet"]) {
+        Kind::Transcription
+    } else if has(&["tts", "kokoro"]) {
+        Kind::Speech
+    } else {
+        Kind::Text
+    }
+}
+
 fn kind(v: &Value) -> Kind {
     let t = v.get("model_type").and_then(Value::as_str).unwrap_or_default();
     match t {
         "vlm" => Kind::Vision,
-        "llm" | "" => Kind::Text,
+        "llm" => Kind::Text,
+        "" => by_name(v.get("id").and_then(Value::as_str).unwrap_or_default()),
         "audio_tts" | "tts" => Kind::Speech,
         "audio_stt" | "stt" => Kind::Transcription,
         "embedding" | "embeddings" => Kind::Embedding,
@@ -64,6 +78,12 @@ pub fn parse_models(v: &Value) -> Vec<Served> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Asks one server what it offers.
+pub async fn ask(endpoint: Endpoint) -> Result<Server, ModelError> {
+    let models = parse_models(&endpoint.get_json("models", Duration::from_secs(5)).await?);
+    Ok(Server { endpoint, models })
 }
 
 /// Probes the loopback ports concurrently.
@@ -105,10 +125,12 @@ mod tests {
             {"id": "omni", "model_type": "vlm", "max_model_len": 65536},
             {"id": "voice", "model_type": "audio_tts"},
             {"id": "plain"},
+            {"id": "gpt-4o-mini-tts"},
+            {"id": "gpt-4o-mini-transcribe"},
         ]});
         let m = parse_models(&v);
         assert_eq!((m[0].kind, m[0].context), (Kind::Vision, Some(65536)));
         assert_eq!(m[1].kind, Kind::Speech);
-        assert_eq!(m[2].kind, Kind::Text);
+        assert_eq!([m[2].kind, m[3].kind, m[4].kind], [Kind::Text, Kind::Speech, Kind::Transcription]);
     }
 }

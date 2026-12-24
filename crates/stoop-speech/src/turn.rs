@@ -715,6 +715,8 @@ impl TurnManager {
                     }
                     self.check_candidate(out);
                 } else {
+                    let clear = window.iter().filter(|(_, good)| *good).count();
+                    tracing::debug!(clear, of = window.len(), needed = n, ?echo_ref_dbfs, "a sound over the assistant did not count as speech");
                     self.user = User::Idle;
                 }
             }

@@ -13,16 +13,23 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use stoop_core::agent::Observation;
+use stoop_core::agent::{Observation, WholeScreen};
 use stoop_core::safety::{PiiDetector, PiiKind, PiiSpan};
-use stoop_platform::{AppInfo, Frame};
+use stoop_platform::{AppInfo, Frame, Rect};
 
 /// How sure the detector has to be.
 const THRESHOLD: f32 = 0.6;
-/// The detector reads this much at a time.
-const PIECE: usize = 1500;
-/// Pieces whose result is kept.
-const CHECKED: usize = 2000;
+/// The detector reads this much at a time, in bytes. The more it is given, the
+/// more it misses: of what was planted in full screens 41 % with 1500, and
+/// 16 % with this, for a quarter more time.
+const PIECE: usize = 180;
+/// A line is read whole up to this length.
+const LINE: usize = 1500;
+/// Lines whose result is kept.
+const CHECKED: usize = 20_000;
+/// Lines before and after a new one that are read with it: what a number is
+/// may be written beside it.
+const BESIDE: usize = 2;
 /// Shorter "secrets" and "numbers" are ids and counts.
 const MIN_CHARS: usize = 5;
 
@@ -43,8 +50,8 @@ pub struct Boundary {
     private: Vec<String>,
     /// Stand-ins and what they stand for, in this conversation.
     vault: Mutex<Vec<(String, String)>>,
-    /// What was found in pieces of text checked before. From one step to the
-    /// next most of a screen is the same.
+    /// What was found in lines checked before. From one step to the next most
+    /// of a screen is the same.
     checked: Mutex<HashMap<String, Vec<PiiSpan>>>,
 }
 
@@ -78,25 +85,39 @@ impl Boundary {
     }
 
     async fn find(&self, text: &str) -> Result<Vec<PiiSpan>, String> {
+        let written = written(text);
+        let lines: Vec<&str> = written.split_inclusive('\n').collect();
         let mut found = Vec::new();
-        for piece in pieces(&without_ids(text), PIECE) {
-            let key = piece.trim().to_owned();
-            if key.is_empty() {
-                continue;
-            }
-            let known = self.checked.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned();
-            let spans = match known {
-                Some(s) => s,
-                None => {
-                    let s = self.pii.detect(&key).await.map_err(|e| e.0)?;
-                    let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
-                    if checked.len() >= CHECKED {
-                        checked.clear();
-                    }
-                    checked.insert(key, s.clone());
-                    s
+        let new: Vec<bool> = {
+            let checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut is_new = |line: &str| match checked.get(line) {
+                Some(spans) => {
+                    found.extend(spans.iter().cloned());
+                    false
                 }
+                None => !line.is_empty(),
             };
+            lines.iter().map(|l| is_new(l.trim())).collect()
+        };
+        for part in around(&new, BESIDE) {
+            let mut spans = Vec::new();
+            for piece in pieces(&lines[part.clone()].concat(), PIECE, LINE) {
+                spans.extend(self.pii.detect(piece.trim()).await.map_err(|e| e.0)?);
+            }
+            let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+            if checked.len() >= CHECKED {
+                checked.clear();
+            }
+            for line in lines[part].iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+                let known = checked.entry(line.to_owned()).or_default();
+                // One that goes over several lines is on each of them.
+                let here = spans.iter().filter(|s| s.text.lines().any(|t| !t.trim().is_empty() && line.contains(t.trim())));
+                for s in here {
+                    if !known.contains(s) {
+                        known.push(s.clone());
+                    }
+                }
+            }
             found.extend(spans);
         }
         found.retain(|s| {
@@ -105,6 +126,7 @@ impl Boundary {
                 && s.text.chars().filter(|c| c.is_alphanumeric()).count() >= MIN_CHARS
                 // A stand-in from before is no news.
                 && !s.text.contains("[email-") && !s.text.contains("[account-")
+                && !(matches!(s.kind, PiiKind::AccountNumber | PiiKind::Phone | PiiKind::Address) && is_amount(text, &s.text))
         });
         // The longest first, so that no part of one is left behind.
         found.sort_by_key(|s| std::cmp::Reverse(s.text.len()));
@@ -116,7 +138,9 @@ impl Boundary {
         if text.trim().is_empty() {
             return Ok(text.to_owned());
         }
+        let start = std::time::Instant::now();
         let found = self.find(text).await?;
+        tracing::debug!(ms = start.elapsed().as_millis(), bytes = text.len(), "checked for personal data");
         let mut vault = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
         for s in &found {
             let real = s.text.trim();
@@ -151,7 +175,7 @@ impl Boundary {
         let tree = obs.tree.as_ref().ok_or("this app does not say what it shows, so its picture cannot be checked for personal data")?;
         let said: Vec<String> =
             tree.elements.iter().map(|e| format!("{} {}", e.label, e.value.as_deref().unwrap_or_default())).collect();
-        let found = self.find(&said.join("\n")).await?;
+        let found = self.find(&tree.elements.iter().map(as_outlined).collect::<Vec<_>>().join("\n")).await?;
         let known: Vec<String> = {
             let vault = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
             found.iter().map(|s| s.text.trim().to_owned()).chain(vault.iter().map(|(_, r)| r.clone())).collect()
@@ -161,11 +185,51 @@ impl Boundary {
         if boxes.is_empty() {
             return Ok((frame.encoded.to_vec(), frame.mime));
         }
-        paint_over(frame, &boxes).map(|p| (p, "image/jpeg"))
+        paint_over(frame, &boxes, None).map(|p| (p, "image/jpeg"))
+    }
+
+    /// The same for all there is on the screen, whose text was read off the
+    /// picture. It is sent as large as the one of `obs`, so that places in
+    /// both are the same.
+    pub async fn whole(&self, all: &WholeScreen, obs: &Observation) -> Result<(Vec<u8>, &'static str), String> {
+        let written = all.lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        let elements = obs.tree.as_ref().map(|t| t.elements.as_slice()).unwrap_or_default();
+        let said: Vec<String> = elements.iter().map(|e| format!("{} {}", e.label, e.value.as_deref().unwrap_or_default())).collect();
+        let mut found = self.find(&written).await?;
+        found.extend(self.find(&elements.iter().map(as_outlined).collect::<Vec<_>>().join("\n")).await?);
+        let known: Vec<String> = {
+            let vault = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
+            found.iter().map(|s| s.text.trim().to_owned()).chain(vault.iter().map(|(_, r)| r.clone())).collect()
+        };
+        let mut boxes = Vec::new();
+        for real in &known {
+            for (from, _) in written.match_indices(real.as_str()) {
+                boxes.extend(lines_at(&all.lines, from, from + real.len()));
+            }
+        }
+        // What is in front is known better from what it says than by reading.
+        boxes.extend(elements.iter().zip(&said).filter(|(e, s)| e.secure || known.iter().any(|k| s.contains(k.as_str()))).map(|(e, _)| e.frame));
+        let size = obs.frame.as_ref().map(|f| (f.width, f.height));
+        paint_over(&all.frame, &boxes, size).map(|p| (p, "image/jpeg"))
     }
 }
 
-fn paint_over(frame: &Frame, boxes: &[stoop_platform::Rect]) -> Result<Vec<u8>, String> {
+/// Where the lines are that hold the bytes `from..to` of all of them, joined.
+fn lines_at(lines: &[(String, Rect)], from: usize, to: usize) -> Vec<Rect> {
+    let mut start = 0;
+    let mut out = Vec::new();
+    for (text, at) in lines {
+        let end = start + text.len();
+        if start < to && end > from {
+            out.push(*at);
+        }
+        start = end + 1;
+    }
+    out
+}
+
+/// The picture with `boxes` black, made `size` if one is given.
+fn paint_over(frame: &Frame, boxes: &[Rect], size: Option<(u32, u32)>) -> Result<Vec<u8>, String> {
     let mut img = image::load_from_memory(&frame.encoded).map_err(|e| format!("the picture is damaged: {e}"))?.to_rgb8();
     let (w, h) = img.dimensions();
     let clamp = |v: f64, max: u32| v.clamp(0.0, f64::from(max)) as u32;
@@ -177,6 +241,9 @@ fn paint_over(frame: &Frame, boxes: &[stoop_platform::Rect]) -> Result<Vec<u8>, 
                 img.put_pixel(px, py, image::Rgb([40, 40, 40]));
             }
         }
+    }
+    if let Some((w, h)) = size.filter(|s| *s != (w, h)) {
+        img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
     }
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
@@ -190,24 +257,85 @@ fn host(url: &str) -> Option<String> {
     Some(host.strip_prefix("www.").unwrap_or(&host).to_owned()).filter(|h| !h.is_empty())
 }
 
-/// An outline without the ids of its elements, which are new at every look and
-/// say nothing.
-fn without_ids(text: &str) -> String {
+/// What is written in an outline: of its elements the words, and not their
+/// ids, kinds and places. Those are most of it, and no one's data. What only
+/// begins like an element is kept.
+fn written(text: &str) -> String {
     let id = |w: &str| w.len() > 1 && w.starts_with('e') && w[1..].bytes().all(|b| b.is_ascii_digit());
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
-        let start = line.len() - line.trim_start().len();
-        let (first, rest) = line[start..].split_once(' ').unwrap_or((&line[start..], ""));
-        out.push_str(&line[..start]);
-        out.push_str(if id(first) { rest } else { &line[start..] });
+        match line.trim_start().split_once(' ') {
+            Some((first, rest)) if id(first) => {
+                out.push_str(words_of_element(rest).unwrap_or(rest));
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            _ => out.push_str(line),
+        }
     }
     out
 }
 
-/// `text` in parts of at most about `size` bytes, cut at line ends where
-/// possible. Where depends on the lines themselves, so that a change in one
-/// place leaves the parts elsewhere as they were.
-fn pieces(text: &str, size: usize) -> Vec<&str> {
+/// Of `role "label" = "value" [state] @ x,y,w,h` what is in quotes. None if it
+/// is anything else.
+fn words_of_element(rest: &str) -> Option<&str> {
+    let (role, more) = rest.trim_end().split_once(' ')?;
+    if role.is_empty() || !role.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        return None;
+    }
+    let (words, state) = match (more.starts_with('"') || more.starts_with("= \""), more.rfind('"')) {
+        (true, Some(to)) => more.split_at(to + 1),
+        _ => ("", more),
+    };
+    let (marks, place) = state.split_once('@').map_or((state, None), |(m, p)| (m, Some(p)));
+    let marks = ["[password field]", "[disabled]", "[focused]"].iter().fold(marks.to_owned(), |m, known| m.replacen(known, "", 1));
+    let number = |n: &str| !n.is_empty() && n.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit());
+    let plain = marks.trim().is_empty() && place.is_none_or(|p| p.trim().split(',').count() == 4 && p.trim().split(',').all(number));
+    plain.then_some(words)
+}
+
+/// Whether `found` is, wherever it is in `text`, an amount or a part of one: a
+/// number with one decimal point. No account, phone or address is such a number.
+fn is_amount(text: &str, found: &str) -> bool {
+    // A sign, a quote or a bracket may have been taken for a part of it.
+    let found = found.trim_matches(|c: char| !c.is_ascii_digit());
+    if found.is_empty() {
+        return false;
+    }
+    let of_number = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',');
+    let mut any = false;
+    for (at, _) in text.match_indices(found) {
+        any = true;
+        let from = text[..at].rfind(|c| !of_number(c)).map_or(0, |i| i + text[i..].chars().next().map_or(1, char::len_utf8));
+        let end = at + found.len();
+        let to = text[end..].find(|c| !of_number(c)).map_or(text.len(), |i| end + i);
+        let number = text[from..to].trim_matches(|c| matches!(c, '.' | ','));
+        let Some((whole, part)) = number.split_once('.') else { return false };
+        let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+        if part.is_empty() || !digits(part) || !whole.split(',').all(digits) || whole.contains(',') && whole.split(',').skip(1).any(|g| g.len() != 3) {
+            return false;
+        }
+    }
+    any
+}
+
+/// The stretches of lines that hold the new ones, each with those `beside` it.
+fn around(new: &[bool], beside: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, _) in new.iter().enumerate().filter(|(_, n)| **n) {
+        let (from, to) = (i.saturating_sub(beside), (i + beside + 1).min(new.len()));
+        match out.last_mut() {
+            Some(last) if from <= last.end => last.end = to,
+            _ => out.push(from..to),
+        }
+    }
+    out
+}
+
+/// `text` in parts of at most `size` bytes, or of one line if that is longer.
+/// Only a line longer than `longest` is cut.
+fn pieces(text: &str, size: usize, longest: usize) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut from, mut at) = (0, 0);
     for line in text.split_inclusive('\n') {
@@ -216,15 +344,9 @@ fn pieces(text: &str, size: usize) -> Vec<&str> {
             from = at;
         }
         at += line.len();
-        // One line in eight ends a part, if there is enough of it.
-        let hash = line.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-        if at - from >= size / 4 && (hash >> 32) % 8 == 0 {
-            out.push(&text[from..at]);
-            from = at;
-        }
         // A line longer than a part.
-        while at - from > size {
-            let mut end = from + size;
+        while at - from > longest {
+            let mut end = from + longest;
             while !text.is_char_boundary(end) {
                 end -= 1;
             }
@@ -236,6 +358,17 @@ fn pieces(text: &str, size: usize) -> Vec<&str> {
         out.push(&text[from..]);
     }
     out
+}
+
+/// What an outline says of an element, to be checked as it is there: what was
+/// checked once is not checked again for the picture.
+fn as_outlined(e: &stoop_platform::Element) -> String {
+    let part = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    match (part(&e.label), part(e.value.as_deref().unwrap_or_default())) {
+        (l, v) if v.is_empty() => format!("\"{l}\""),
+        (l, v) if l.is_empty() => format!("= \"{v}\""),
+        (l, v) => format!("\"{l}\" = \"{v}\""),
+    }
 }
 
 #[cfg(test)]
@@ -283,9 +416,7 @@ pub(crate) mod tests {
             frame: None,
             tree: Some(ElementTree { app: app.clone(), window_title: None, document_url: url.map(Into::into), elements, truncated: false }),
             focus: FocusContext { app: Some(app), document_url: url.map(Into::into), ..Default::default() },
-            windows: vec![],
-            untold: vec![],
-            dialogs: vec![],
+            ..Default::default()
         }
     }
 
@@ -363,13 +494,38 @@ pub(crate) mod tests {
         assert!(img.get_pixel(70, 15).0[0] > 200, "not over the weather");
     }
 
+    #[tokio::test]
+    async fn the_whole_screen_leaves_with_what_was_read_in_it_painted_over() {
+        let mut obs = screen("Safari", None, vec![]);
+        obs.frame = Some(Frame { width: 50, height: 25, scale: 1.0, ..picture() });
+        let at = |x: f64, y: f64| Rect { x, y, w: 10.0, h: 5.0 };
+        let lines = vec![("Weather".into(), at(40.0, 25.0)), ("write to kim@example.com".into(), at(15.0, 35.0)), ("News".into(), at(40.0, 35.0))];
+        let all = WholeScreen { frame: picture(), lines };
+        let (sent, _) = boundary(false).whole(&all, &obs).await.expect("a picture");
+        let img = image::load_from_memory_with_format(&sent, image::ImageFormat::Jpeg).expect("a jpeg").to_rgb8();
+        assert_eq!(img.dimensions(), (50, 25), "places in it are those of the picture before");
+        assert!(img.get_pixel(10, 17).0[0] < 90, "over the address");
+        assert!(img.get_pixel(35, 7).0[0] > 200 && img.get_pixel(35, 17).0[0] > 200, "not over the rest");
+        assert!(boundary(true).whole(&all, &obs).await.is_err(), "nothing is sent unchecked");
+    }
+
+    #[test]
+    fn personal_data_over_two_lines_is_found_in_both() {
+        let at = |y: f64| Rect { x: 0.0, y, w: 1.0, h: 1.0 };
+        let lines = [("Ship to 12 Elm".to_owned(), at(1.0)), ("Street, Reno".into(), at(2.0)), ("Total".into(), at(3.0))];
+        assert_eq!(lines_at(&lines, 8, 21), [at(1.0), at(2.0)]);
+        assert_eq!(lines_at(&lines, 15, 21), [at(2.0)]);
+    }
+
     #[test]
     fn long_text_is_read_in_parts_that_lose_nothing() {
         let t: String = (0..400).map(|i| format!("é line {i} of many\n")).collect();
-        let p = pieces(&t, 1500);
-        assert!(p.len() > 4 && p.iter().all(|x| x.len() <= 1500 && x.ends_with('\n')));
+        let p = pieces(&t, 180, 1500);
+        assert!(p.len() > 4 && p.iter().all(|x| x.len() <= 180 && x.ends_with('\n')));
         assert_eq!(p.concat(), t);
-        assert_eq!(pieces(&"é".repeat(2000), 1500).concat().chars().count(), 2000);
+        assert_eq!(pieces(&"é".repeat(2000), 180, 1500).concat().chars().count(), 2000);
+        let long = format!("short\n{}\nshort\n", "word ".repeat(100));
+        assert_eq!(pieces(&long, 180, 1500).len(), 3, "a line is not cut in the middle of a number");
     }
 
     /// Counts what it is asked to read.
@@ -397,5 +553,66 @@ pub(crate) mod tests {
         assert!(again * 5 < all, "{again} of {all}");
         assert!(!first.contains("@example.com") && !second.contains("@example.com"), "{second}");
         assert!(second.contains("e7 link") && second.contains("e157 text"), "ids are kept in what is sent");
+    }
+
+    /// Notes what it is given to read.
+    struct Reads(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl PiiDetector for Reads {
+        async fn detect(&self, text: &str) -> GuardResult<Vec<PiiSpan>> {
+            self.0.lock().expect("lock").push(text.into());
+            Looks { fails: false }.detect(text).await
+        }
+    }
+
+    #[tokio::test]
+    async fn only_new_lines_are_read_and_those_beside_them() {
+        let reads = Arc::new(Reads(Mutex::default()));
+        let b = Boundary::new(reads.clone(), &[]);
+        let page = |changed: &str| (0..60).map(|i| if i == 30 { format!("e{i} text \"{changed}\"\n") } else { format!("e{i} text \"line {i}\"\n") }).collect::<String>();
+        b.conceal(&page("bob@example.com")).await.expect("checked");
+        reads.0.lock().expect("lock").clear();
+        let sent = b.conceal(&page("ann@example.com")).await.expect("checked");
+        assert!(!sent.contains("ann@"), "{sent}");
+        assert_eq!(*reads.0.lock().expect("lock"), ["\"line 28\"\n\"line 29\"\n\"ann@example.com\"\n\"line 31\"\n\"line 32\""]);
+
+        // In another conversation it is still known what was found, and the picture needs no new check.
+        let kept = Boundary { vault: Mutex::default(), ..b };
+        assert!(!kept.conceal(&page("ann@example.com")).await.expect("checked").contains("ann@"));
+        let at = Rect { x: 0.0, y: 0.0, w: 5.0, h: 5.0 };
+        let mut obs = screen("Notes", None, vec![text(1, "line 3", at), text(2, "ann@example.com", at)]);
+        obs.frame = Some(picture());
+        assert_ne!(kept.picture(&obs).await.expect("checked").0, picture().encoded.to_vec(), "painted over");
+        assert_eq!(reads.0.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn of_an_outline_only_the_words_are_checked() {
+        let outline = "App: Mail\ne12 button @ 4,23,12,12\ne13 text_field \"To\" = \"ann@example.com\" [focused] @ 100,200,30,40\nplain words\n";
+        assert_eq!(written(outline), "App: Mail\n\"To\" = \"ann@example.com\"\nplain words\n");
+        // Of a page that is read, or a file.
+        for other in ["e5 ann@example.com\n", "e5 mail ann@example.com \"at work\"\n", "e5 text \"Ann\" lives at 12 Elm Street\n", "e5 call 4,2,5,ann\n", "e5 call 425,455,13,13\n"] {
+            assert!(written(other).contains(&other[3..]), "{other} -> {}", written(other));
+        }
+    }
+
+    #[test]
+    fn an_amount_is_not_an_account() {
+        for (text, found) in [("0.101490720694521", "101490720694521"), ("= \"10.1490720694521%\"", "10.1490720694521"), ("$1,234,567.89 in all", "1,234,567.89"), ("合计12345.67元", "12345.67"), ("= \"-6.29830382720884\"", "\"-6.29830382720884"), ("(1,234.57)", "1,234.57)\"")] {
+            assert!(is_amount(text, found), "{text}");
+        }
+        for (text, found) in [
+            ("4111111111111111", "4111111111111111"),
+            ("call 425.455.1313", "425.455.1313"),
+            ("425-455-1313", "425-455-1313"),
+            ("IBAN DE89 3704", "3704"),
+            ("0.5 and account 12345678, also 0.12345678", "12345678"),
+            ("12,34.5", "12,34.5"),
+            ("12.5 Elm Street, Reno 89501", "12.5 Elm Street, Reno 89501"),
+            ("Elm Street", "Elm Street"),
+        ] {
+            assert!(!is_amount(text, found), "{text}");
+        }
     }
 }

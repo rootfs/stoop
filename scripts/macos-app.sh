@@ -53,6 +53,10 @@ command -v cargo-packager >/dev/null || cargo install --locked cargo-packager
 cargo packager -q -p stoop --formats app --release
 
 app="$root/target/packager/Stoop.app"
+# MLX looks for its GPU kernels beside the program. Only programs may be there,
+# so it finds a link.
+cp "$root/target/release/mlx.metallib" "$app/Contents/Resources/"
+ln -sf ../Resources/mlx.metallib "$app/Contents/MacOS/mlx.metallib"
 codesign --force --options runtime --timestamp=none \
   --entitlements "$root/macos/entitlements.plist" \
   --sign "$identity" "$app"

@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use stoop_core::model::Transcribe;
 use stoop_app::stack::Stack;
 use stoop_app::talk::{self, TalkEvent, TalkOptions};
 use stoop_app::permissions;
@@ -54,6 +55,9 @@ pub enum Event {
 }
 
 /// How long the conversation may take to wind down.
+/// Asleep for so long, it may stay so. The speech models have 6 GB, and are back
+/// in half a second, before the first word is said.
+const GIVE_BACK: Duration = Duration::from_secs(5 * 60);
 const WIND_DOWN: Duration = Duration::from_secs(4);
 
 struct Talking {
@@ -81,6 +85,8 @@ struct Session {
     assistant: Option<Arc<Assistant>>,
     talking: Option<Talking>,
     doze: Arc<Doze>,
+    /// It is asleep, and at this time gives back what memory it can.
+    idle: Option<tokio::time::Instant>,
     /// Tells the user's voice from others.
     follower: Option<Arc<Follower>>,
 }
@@ -116,6 +122,10 @@ impl Session {
     /// Starts listening.
     async fn wake(&mut self) -> Result<()> {
         self.out.send(Event::Awake);
+        self.idle = None;
+        if let Some((s, _)) = &self.made {
+            s.speech.hearing.wake();
+        }
         self.doze.set(false);
         if self.talking.is_some() {
             self.out.send(Event::Talk(TalkEvent::Ready));
@@ -142,6 +152,9 @@ impl Session {
 
     /// Closes the microphone and stops whatever was going on.
     async fn hush(&mut self) {
+        if let Some(a) = &self.assistant {
+            a.stop_helpers();
+        }
         if let Some(mut t) = self.talking.take() {
             t.cancel.cancel();
             if tokio::time::timeout(WIND_DOWN, &mut t.run).await.is_err() {
@@ -172,8 +185,17 @@ impl Session {
 
     async fn run(mut self, mut commands: UnboundedReceiver<Command>) {
         loop {
+            let idle = self.idle;
             let next = tokio::select! {
                 c = commands.recv() => c,
+                () = async { tokio::time::sleep_until(idle.unwrap_or_else(tokio::time::Instant::now)).await }, if idle.is_some() => {
+                    self.idle = None;
+                    if let Some((s, _)) = &self.made {
+                        tracing::info!("asleep for a while; the speech models give back their memory");
+                        s.speech.hearing.rest();
+                    }
+                    continue;
+                }
                 r = self.ended() => {
                     match r {
                         Ok(()) => { self.out.send(Event::Asleep(false)); }
@@ -198,6 +220,7 @@ impl Session {
                 }
                 Some(Command::Sleep | Command::Deafen) => {
                     self.hush().await;
+                    self.idle = Some(tokio::time::Instant::now() + GIVE_BACK);
                     self.out.send(Event::Asleep(false));
                     Ok(())
                 }
@@ -241,6 +264,6 @@ impl Session {
 pub fn start(mut config: Config, watch: Arc<Watch>, levels: Arc<Levels>, out: UnboundedSender<Event>, commands: UnboundedReceiver<Command>) {
     config.resume = config.resume.or_else(config::last_conversation);
     let doze = Arc::new(Doze::new(config.wake_phrase.trim(), false));
-    let s = Session { config, watch, levels, out: Out(out), made: None, assistant: None, talking: None, doze, follower: None };
+    let s = Session { config, watch, levels, out: Out(out), made: None, assistant: None, talking: None, doze, idle: None, follower: None };
     tokio::spawn(s.run(commands));
 }

@@ -67,7 +67,7 @@ impl Effect {
 }
 
 /// The element an action targets, as reported by the platform.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TargetInfo {
     pub role: String,
     pub label: String,
@@ -75,7 +75,7 @@ pub struct TargetInfo {
 }
 
 /// One proposed tool call, resolved against the current screen.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProposedAction {
     /// Tool name, e.g. `click`, `type_text`, `press`, `open`, `app_action`, `mcp`.
     pub tool: String,

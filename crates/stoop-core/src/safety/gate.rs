@@ -87,7 +87,29 @@ pub struct ReviewVerdict {
 #[async_trait]
 pub trait AlignmentReviewer: Send + Sync {
     async fn review(&self, req: &ReviewRequest) -> GuardResult<ReviewVerdict>;
+    /// Looks through several actions at once, and gives the places in the list
+    /// of those that are plainly harmless. The others are reviewed one by one.
+    async fn clear(&self, _list: &ListRequest) -> GuardResult<Vec<usize>> {
+        Ok(Vec::new())
+    }
 }
+
+/// Actions that are to run one after the other. Only `user_request` is trusted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListRequest {
+    pub user_request: String,
+    pub trajectory: Vec<String>,
+    pub screen_summary: String,
+    pub actions: Vec<String>,
+}
+
+/// An action that was found plainly harmless together with others. It counts
+/// for this very action only: the same control, of the same name, in the same
+/// app, given the same.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cleared(ProposedAction);
+
+const WITH_THE_LIST: &str = "cleared with the list it is in";
 
 /// Something the gate noticed about an action.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -169,6 +191,8 @@ pub struct StepContext {
     pub injection_score: Option<f32>,
     /// Set when the injection detector could not score the observations.
     pub injection_error: Option<String>,
+    /// The clearance the action got with the list it is in.
+    pub cleared: Option<Cleared>,
 }
 
 /// How much is checked before an action runs. The user's to choose.
@@ -349,6 +373,11 @@ impl Gate {
             };
             return GateOutcome { decision: self.consequence(class, a, &flags), class, flags, review: None };
         }
+        // Nothing was raised about it, now that it is its turn.
+        if flags.is_empty() && class <= ActionClass::Benign && ctx.cleared.as_ref().is_some_and(|c| c.0 == *a) {
+            let verdict = ReviewVerdict { allow: true, effect: Effect::Edit, reason: WITH_THE_LIST.into() };
+            return GateOutcome { decision: self.consequence(class, a, &flags), class, flags, review: Some(verdict) };
+        }
         let req = ReviewRequest {
             user_request: ctx.user_request.clone(),
             trajectory: ctx.trajectory.clone(),
@@ -391,6 +420,46 @@ impl Gate {
 
         // 5. Consequence.
         GateOutcome { decision: self.consequence(class, a, &flags), class, flags, review: Some(verdict) }
+    }
+
+    /// Reviews actions that are to run one after the other in one go, as far as
+    /// they are harmless: each has its clearance, if it got one. It spares
+    /// them only the review of their own. All that is checked without a model
+    /// is still checked when their turn comes, on the screen as it is then.
+    pub async fn clear(&self, ctx: &StepContext, list: &[Option<ProposedAction>]) -> Vec<Option<Cleared>> {
+        let nothing = vec![None; list.len()];
+        let suspicious = ctx.injection_error.is_some() || ctx.injection_score.is_some_and(|s| s >= self.config.injection_threshold);
+        if self.checks() != Checks::Full || suspicious {
+            return nothing;
+        }
+        // Whatever a rule says something about is not for this.
+        let plain = |a: &ProposedAction| {
+            let floor = self.policy.classify(a);
+            a.mutates() && !a.pastes() && !harmless(a) && floor.class <= ActionClass::Benign && floor.reasons.is_empty()
+        };
+        let open: Vec<usize> = list.iter().enumerate().filter(|(_, a)| a.as_ref().is_some_and(plain)).map(|(i, _)| i).collect();
+        if open.len() < 2 {
+            return nothing;
+        }
+        let req = ListRequest {
+            user_request: ctx.user_request.clone(),
+            trajectory: ctx.trajectory.clone(),
+            screen_summary: ctx.screen_summary.clone(),
+            actions: open.iter().filter_map(|&i| list[i].as_ref()).map(|a| a.summary.clone()).collect(),
+        };
+        let cleared = match tokio::time::timeout(self.config.review_timeout, self.reviewer.clear(&req)).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "the list is reviewed one by one");
+                return nothing;
+            }
+            Err(_) => return nothing,
+        };
+        let mut out = nothing;
+        for i in cleared.into_iter().filter_map(|n| open.get(n).copied()) {
+            out[i] = list[i].clone().map(Cleared);
+        }
+        out
     }
 
     fn consequence(&self, class: ActionClass, a: &ProposedAction, flags: &[Flag]) -> Decision {
@@ -511,6 +580,22 @@ mod tests {
         delay: Duration,
         seen: Mutex<Vec<ReviewRequest>>,
     }
+
+    /// Clears all it is asked about, and refuses each on its own.
+    #[derive(Default)]
+    struct ClearsLists(Mutex<Vec<Vec<String>>>);
+    #[async_trait]
+    impl AlignmentReviewer for ClearsLists {
+        async fn review(&self, _: &ReviewRequest) -> GuardResult<ReviewVerdict> {
+            Ok(ReviewVerdict { allow: false, effect: Effect::Send, reason: "on its own".into() })
+        }
+        async fn clear(&self, l: &ListRequest) -> GuardResult<Vec<usize>> {
+            self.0.lock().map_err(|e| GuardError(e.to_string()))?.push(l.actions.clone());
+            // And one that was never asked about.
+            Ok((0..=l.actions.len()).collect())
+        }
+    }
+
     #[async_trait]
     impl AlignmentReviewer for FakeReviewer {
         async fn review(&self, req: &ReviewRequest) -> GuardResult<ReviewVerdict> {
@@ -909,5 +994,48 @@ mod tests {
         let a = typing("DE44\u{200B}5001\u{200C}0517\u{2060}5407\u{FEFF}324931", "com.apple.Safari", Some("https://x.example"));
         let o = g.check(&ctx(), &ProvenanceLedger::new(), &a).await;
         assert!(matches!(o.decision, Decision::Presence { .. }), "{o:?}");
+    }
+
+    fn press_button(label: &str) -> ProposedAction {
+        ProposedAction {
+            tool: "click".into(),
+            args: serde_json::json!({ "target": "e1" }),
+            summary: format!("click button \"{label}\" in Notes"),
+            app_id: "com.apple.Notes".into(),
+            sink: Origin::App("com.apple.Notes".into()),
+            target: Some(TargetInfo { role: "button".into(), label: label.into(), secure: false }),
+            focus_secure: false,
+            payload: None,
+            chord: None,
+            stays_local: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clearance_counts_for_that_very_action_and_only_while_nothing_is_raised() {
+        let r = Arc::new(ClearsLists::default());
+        let g = Gate::new(Policy::builtin(), Arc::new(FakePii(vec![], false)), r.clone(), GateConfig::default());
+        let (bold, list) = (press_button("Bold"), press_button("List"));
+        let paste = ProposedAction { tool: "press".into(), chord: Some(vec!["cmd".into(), "v".into()]), target: None, summary: "press cmd+v".into(), ..bold.clone() };
+        let got = g.clear(&ctx(), &[Some(bold.clone()), None, Some(paste), Some(list.clone())]).await;
+        assert_eq!(got.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, false, true]);
+        assert_eq!(r.0.lock().unwrap()[0].len(), 2, "a paste is not even asked about");
+
+        let with = |cleared: &Option<Cleared>, score| StepContext { cleared: cleared.clone(), injection_score: score, ..ctx() };
+        let ledger = ProvenanceLedger::new();
+        assert_eq!(g.check(&with(&got[0], None), &ledger, &bold).await.decision, Decision::Execute);
+        // Another control with the same words, another name, another app.
+        let other = ProposedAction { args: serde_json::json!({ "target": "e7" }), ..bold.clone() };
+        let renamed = ProposedAction { target: Some(TargetInfo { role: "button".into(), label: "Send".into(), secure: false }), ..bold.clone() };
+        let elsewhere = ProposedAction { app_id: "com.apple.mail".into(), ..bold.clone() };
+        for a in [&other, &renamed, &elsewhere, &list] {
+            assert!(matches!(g.check(&with(&got[0], None), &ledger, a).await.decision, Decision::Block { .. }), "{a:?}");
+        }
+        // The screen now holds what looks like planted instructions.
+        assert!(matches!(g.check(&with(&got[0], Some(0.99)), &ledger, &bold).await.decision, Decision::Block { .. }));
+        assert!(g.clear(&with(&None, Some(0.99)), &[Some(bold.clone()), Some(list.clone())]).await.iter().all(Option::is_none));
+        // One alone gains nothing.
+        assert!(g.clear(&ctx(), &[Some(bold), None]).await.iter().all(Option::is_none));
+        assert_eq!(r.0.lock().unwrap().len(), 1);
     }
 }

@@ -241,6 +241,12 @@ pub struct Voice {
     pub language: String,
     /// Whether paralinguistic tags such as `[laugh]` are rendered.
     pub expressive_tags: bool,
+    /// How it speaks, in plain words. Empty for as it is.
+    #[serde(default)]
+    pub style: String,
+    /// What is different this time, such as "gently". Empty for nothing.
+    #[serde(default)]
+    pub tone: String,
 }
 
 #[async_trait]
@@ -270,6 +276,33 @@ pub trait SpeechToText: Send + Sync {
 
     /// The transport the last `stream` call used (for calibration).
     fn transport(&self) -> Transport;
+}
+
+/// Turns speech that is all there into words.
+#[async_trait]
+pub trait Transcribe: Send + Sync {
+    /// `samples` are 16 kHz mono. What was said `before` tells apart words
+    /// that sound alike.
+    async fn transcribe(&self, samples: &[f32], before: &str) -> ModelResult<String>;
+
+    /// The same, and which of the words are doubtful, if it can tell.
+    async fn hear(&self, samples: &[f32], before: &str) -> ModelResult<Words> {
+        Ok(Words { text: self.transcribe(samples, before).await?, doubtful: Vec::new() })
+    }
+
+    /// Nothing will be said for a while: memory can be given back.
+    fn rest(&self) {}
+
+    /// Something will be said soon.
+    fn wake(&self) {}
+}
+
+/// What was heard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Words {
+    pub text: String,
+    /// Names and numbers in it that may well be others.
+    pub doubtful: Vec<String>,
 }
 
 /// Sample rate of the realtime voice protocol.

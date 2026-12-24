@@ -30,7 +30,7 @@ pub mod turn;
 pub mod vad;
 pub mod voice;
 
-pub use driver::{SpeechOutput, Strangers, VoiceControl, VoiceEvent, VoiceLoop, VoiceLoopConfig};
+pub use driver::{Cut, SpeechOutput, Strangers, VoiceControl, VoiceEvent, VoiceLoop, VoiceLoopConfig};
 pub use judge::{ChatJudge, Interruption, InterruptionJudge, JudgeContext};
 #[cfg(feature = "smart-turn")]
 pub use smart_turn::{Accelerator, SmartTurn, SmartTurnOptions};

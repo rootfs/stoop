@@ -6,31 +6,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use stoop_core::model::ModelResult;
+use stoop_core::model::Transcribe;
 use stoop_speech::resample::StreamResampler;
 
 use crate::reviewer::Heard;
 use crate::tap::{Speaker, TapEvent};
-
-/// Speech-to-text for played audio.
-#[async_trait]
-pub trait Transcriber: Send + Sync {
-    /// 16 kHz mono samples.
-    async fn transcribe(&self, pcm16k: &[f32], cancel: CancellationToken) -> ModelResult<String>;
-}
-
-#[async_trait]
-impl Transcriber for stoop_models::OpenAiStt {
-    async fn transcribe(&self, pcm16k: &[f32], cancel: CancellationToken) -> ModelResult<String> {
-        tokio::select! {
-            r = self.transcribe(pcm16k, "") => r,
-            () = cancel.cancelled() => Ok(String::new()),
-        }
-    }
-}
 
 /// A finished piece of played speech.
 #[derive(Debug, Clone, PartialEq)]
@@ -98,7 +80,7 @@ impl Segmenter {
 /// `speaking` is updated as audio plays (for interruption decisions).
 pub async fn listen(
     mut taps: mpsc::UnboundedReceiver<TapEvent>,
-    transcriber: Arc<dyn Transcriber>,
+    transcriber: Arc<dyn Transcribe>,
     origin: Instant,
     out: mpsc::UnboundedSender<Heard>,
     speaking: Arc<std::sync::atomic::AtomicBool>,
@@ -124,7 +106,11 @@ pub async fn listen(
                         continue;
                     }
                 }
-                match transcriber.transcribe(&pcm, cancel.clone()).await {
+                let words = tokio::select! {
+                    words = transcriber.transcribe(&pcm, "") => words,
+                    () = cancel.cancelled() => return,
+                };
+                match words {
                     Ok(text) if !text.is_empty() => {
                         let at = p.at.saturating_duration_since(origin);
                         if out.send(Heard { at, text, cut_off: p.cut_off }).is_err() {

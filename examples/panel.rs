@@ -5,21 +5,23 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use stoop::doing::Watch;
+use stoop::doing::{Mark, Watch};
 use stoop::level::Levels;
 use stoop::ui::session::Event;
 use stoop::ui::{Wires, ring, show};
 use tokio::sync::mpsc::unbounded_channel;
 use stoop_app::talk::{ConfirmKind, Speaker, TalkEvent as E};
 use stoop_core::agent::Outcome;
+use stoop_platform::Rect;
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter("stoop=info").with_writer(std::io::stdout).init();
     let scene = std::env::args().nth(1).and_then(|s| s.parse().ok()).map_or(Duration::from_secs(3), Duration::from_secs_f64);
-    backdrop();
+    let below = backdrop();
     let (tx, events) = unbounded_channel();
     let (commands, mut asked) = unbounded_channel();
     let (does, doing) = unbounded_channel();
+    let (point, pointed) = unbounded_channel();
     let levels = Arc::new(Levels::default());
     let voices = levels.clone();
     std::thread::spawn(move || {
@@ -93,6 +95,12 @@ fn main() -> anyhow::Result<()> {
         talk(E::TaskFinished { task: 1, outcome: Outcome::Replied(String::new()) });
         mark("answered");
         wait(1.0);
+        for (x, y, w, h, label) in [(90.0, 60.0, 120.0, 28.0, "First here"), (640.0, 16.0, 70.0, 22.0, "Then Share, at the edge")] {
+            point.send(Mark { at: Rect { x: below.x + x, y: below.y + y, w, h }, label: label.into() }).unwrap();
+        }
+        ring();
+        mark("pointing");
+        wait(1.0);
         talk(E::TaskStarted { task: 2, instruction: "Tell Dana I'll be ten minutes late.".into() });
         talk(E::ConfirmationRequested { task: 2, summary: "send “I'll be ten minutes late” to Dana".into(), kind: ConfirmKind::Countdown { seconds: 3 } });
         mark("asking");
@@ -106,12 +114,12 @@ fn main() -> anyhow::Result<()> {
         wait(1.0);
         std::process::exit(0);
     });
-    show(Wires { events, commands, doing, watch: Arc::new(Watch::default()), levels }, None, stoop_core::safety::Checks::Full, false)
+    show(Wires { events, commands, doing, pointed, watch: Arc::new(Watch::default()), levels }, None, stoop_core::safety::Checks::Full, false)
 }
 
 /// Something with colour and detail behind the glass, instead of whatever the
-/// screen shows.
-fn backdrop() {
+/// screen shows. Where it is, from the top left.
+fn backdrop() -> Rect {
     use objc2::{MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{NSApplication, NSBackingStoreType, NSColor, NSScreen, NSTextField, NSWindow, NSWindowStyleMask};
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
@@ -140,6 +148,8 @@ fn backdrop() {
         root.addSubview(&l);
     }
     w.orderFrontRegardless();
-    println!("backdrop {} {} {} {}", at.x, NSScreen::screens(mtm).objectAtIndex(0).frame().size.height - at.y - size.height, size.width, size.height);
+    let below = Rect { x: at.x, y: NSScreen::screens(mtm).objectAtIndex(0).frame().size.height - at.y - size.height, w: size.width, h: size.height };
+    println!("backdrop {} {} {} {}", below.x, below.y, below.w, below.h);
     std::mem::forget(w);
+    below
 }

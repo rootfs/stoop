@@ -18,8 +18,8 @@ use futures::channel::oneshot;
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
 use stoop_platform::{
-    AccessibilityTree, Dialog, Element, ElementAction, ElementId, ElementTree, FocusContext, Keyboard, Permission,
-    PlatformError, Rect, Result, TreeScope, takes_text,
+    AccessibilityTree, AppInfo, Dialog, Element, ElementAction, ElementId, ElementTree, FocusContext, Keyboard, Permission,
+    PlatformError, Point, Rect, Result, TreeScope, Under, takes_text,
 };
 
 use crate::ffi;
@@ -35,6 +35,7 @@ const SNAPSHOT_TIME_BUDGET: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_ELEMENTS: usize = 300;
 const MAX_ELEMENTS_CAP: usize = 2_000;
 const MAX_DEPTH: usize = 32;
+const IDS_MAX: usize = 20_000;
 const LABEL_MAX: usize = 200;
 /// How long an app may take to show a text change it accepted.
 const REPLACE_POLLS: usize = 20;
@@ -48,6 +49,7 @@ const DIALOG_MAX: usize = 600;
 const DIALOG_APP_TIMEOUT: f32 = 0.25;
 const DIALOGS_TIME_BUDGET: Duration = Duration::from_millis(1200);
 const PARENT_WALK_MAX: usize = 64;
+const CONTROL_WALK_MAX: usize = 4;
 
 /// Attributes fetched in one round trip per element. `AXValue` is fetched
 /// separately so it is never requested for secure fields.
@@ -72,6 +74,7 @@ enum Job {
     Dialogs(oneshot::Sender<Result<Vec<Dialog>>>),
     Answer(Dialog, String, oneshot::Sender<Result<()>>),
     Keyboard(Option<ElementId>, oneshot::Sender<Result<Option<Keyboard>>>),
+    Under(Point, oneshot::Sender<Result<Option<Under>>>),
 }
 
 #[derive(Debug, Default)]
@@ -146,6 +149,10 @@ impl AccessibilityTree for MacAccessibility {
     async fn keyboard(&self, element: Option<ElementId>) -> Result<Option<Keyboard>> {
         self.submit(|tx| Job::Keyboard(element, tx)).await
     }
+
+    async fn under(&self, at: Point) -> Result<Option<Under>> {
+        self.submit(|tx| Job::Under(at, tx)).await
+    }
 }
 
 #[derive(Default)]
@@ -153,6 +160,9 @@ struct Worker {
     next_id: u32,
     /// Elements of the latest snapshot, with the pid of their app.
     elements: HashMap<u32, CFRetained<AXUIElement>>,
+    /// The ids given to elements so far. One keeps its id for as long as it
+    /// is there, so that a screen can be told by what is new on it.
+    ids: HashMap<CFRetained<AXUIElement>, u32>,
     pid: i32,
     /// Chromium apps asked to put their web content in the tree.
     web_trees: crate::webtree::WebTrees,
@@ -183,6 +193,9 @@ impl Worker {
                 Job::Keyboard(id, tx) => {
                     let _ = tx.send(self.keyboard(id));
                 }
+                Job::Under(at, tx) => {
+                    let _ = tx.send(under(at));
+                }
             }
         }
     }
@@ -192,9 +205,22 @@ impl Worker {
         self.next_id
     }
 
+    fn id_of(&mut self, el: &CFRetained<AXUIElement>) -> u32 {
+        // In a tree that names an element twice, each place has its own.
+        if let Some(id) = self.ids.get(el).copied().filter(|id| !self.elements.contains_key(id)) {
+            return id;
+        }
+        let id = self.alloc_id();
+        self.ids.insert(el.clone(), id);
+        id
+    }
+
     fn snapshot(&mut self, scope: &TreeScope) -> Result<ElementTree> {
         ensure_trusted()?;
         self.elements.clear();
+        if self.ids.len() > IDS_MAX {
+            self.ids.clear();
+        }
         let (app, window_bounds) = crate::apps::frontmost()?;
         self.pid = app.pid;
         let app_el = ffi::ax_application(app.pid);
@@ -339,7 +365,7 @@ impl Worker {
             if !is_reportable(neutral, !label.is_empty(), !actions.is_empty()) {
                 continue;
             }
-            let id = self.alloc_id();
+            let id = self.id_of(&el);
             elements.push(Element {
                 id: ElementId(id),
                 role: neutral.to_string(),
@@ -454,6 +480,44 @@ impl Worker {
         });
         Ok(Some(Keyboard { here, holder: ffi::ax_hash(&holder), takes_text: takes_text(role), what: format!("{role} \"{label}\""), covered }))
     }
+}
+
+/// What is drawn at a point, in whichever app. What stands there may be a
+/// part of a control, such as the picture on a button.
+fn under(at: Point) -> Result<Option<Under>> {
+    ensure_trusted()?;
+    let system = ffi::ax_system_wide();
+    ffi::ax_set_timeout(&system, MESSAGING_TIMEOUT);
+    let Some(el) = ffi::ax_element_at(&system, at.x, at.y) else { return Ok(None) };
+    let Some(pid) = ffi::ax_pid(&el) else { return Ok(None) };
+    if pid == std::process::id() as i32 {
+        return Err(PlatformError::Refused("Stoop's own window is there, which only the user works".into()));
+    }
+    let Some(app) = crate::apps::running_app(pid) else { return Ok(None) };
+    let mut part = Some(el.clone());
+    for _ in 0..CONTROL_WALK_MAX {
+        let Some(e) = part else { break };
+        let native = string_attr(&e, "AXRole").unwrap_or_default();
+        let subrole = string_attr(&e, "AXSubrole");
+        if matches!(native.as_str(), "" | "AXWindow" | "AXApplication") {
+            break;
+        }
+        if is_secure(&native, subrole.as_deref()) || ffi::ax_action_names(&e).iter().any(|a| a == "AXPress") {
+            return Ok(Some(named(&e, app, &native, subrole.as_deref())));
+        }
+        part = ffi::ax_attr(&e, "AXParent").ok().flatten().and_then(ffi::ax_element);
+    }
+    let native = string_attr(&el, "AXRole").unwrap_or_default();
+    Ok(Some(named(&el, app, &native, string_attr(&el, "AXSubrole").as_deref())))
+}
+
+fn named(el: &AXUIElement, app: AppInfo, native: &str, subrole: Option<&str>) -> Under {
+    let label = ["AXTitle", "AXDescription", "AXHelp", "AXPlaceholderValue"]
+        .iter()
+        .find_map(|a| string_attr(el, a).filter(|t| !t.trim().is_empty()))
+        .map(|t| clean_text(&t, LABEL_MAX))
+        .unwrap_or_default();
+    Under { app, role: neutral_role(native, subrole).to_owned(), label, secure: is_secure(native, subrole) }
 }
 
 /// The open dialogs of every app on the screen.

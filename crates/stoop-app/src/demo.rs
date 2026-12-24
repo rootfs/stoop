@@ -23,7 +23,7 @@ use stoop_demo::captions::CaptionEvent;
 use stoop_demo::eyes::{CHROME, KEYNOTE, MODEL_SIDE, WindowEyes, WindowTarget, snap};
 use stoop_demo::hearing;
 use stoop_demo::mic::{MicConfig, VirtualMic};
-use stoop_demo::persona::{self, Persona, PersonaConfig, PersonaEnd, Senses};
+use stoop_demo::persona::{Persona, PersonaConfig, PersonaEnd, Senses};
 use stoop_demo::privacy::{self, PrivacyConfig};
 use stoop_demo::recorder::{self, Recorder, RecorderConfig};
 use stoop_demo::reviewer::{Goal, JsonlEvidenceLog, Reviewer, ReviewerConfig};
@@ -85,8 +85,8 @@ pub async fn run(args: DemoArgs) -> Result<()> {
     let mut stack = args.stack.clone();
     let pii: Arc<dyn PiiDetector> = Arc::clone(&stack.pii);
     let platform = Arc::clone(&stack.platform);
-    let endpoint = stack.server.endpoint.clone();
     let speakers = stack.platform.audio().context("this platform has no audio")?;
+    let (ears, tts) = (stack.speech.hearing.clone(), Arc::new(stack.speech.speaking.clone()));
 
     // Pre-flight: a Chrome Guest window, and nothing personal in the windows.
     eprintln!("Opening a Chrome Guest window on {} …", args.url);
@@ -156,7 +156,6 @@ pub async fn run(args: DemoArgs) -> Result<()> {
     // The page in full, for the persona to check facts against.
     let source = read_page(&args.url).await;
     // The persona: hears the tapped playback, sees the two windows.
-    let (ears, tts) = persona::voices(&endpoint);
     let evidence = out_dir.join("evidence.jsonl");
     let log = JsonlEvidenceLog::create(&evidence, Some(out_dir.join("evidence-frames")))?;
     let max_session = Duration::from_secs(args.max_minutes.max(1) * 60);

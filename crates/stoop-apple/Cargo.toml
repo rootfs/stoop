@@ -5,19 +5,32 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Pieces of the macOS plugin: LocalAuthentication, microphone grant."
+description = "Pieces of the macOS plugin: LocalAuthentication, microphone grant, system voice and dictation."
 
 [dependencies]
 async-trait = "0.1.92"
 futures = "0.3.34"
+stoop-core = { version = "0.1.0", path = "../stoop-core" }
 stoop-platform = { version = "0.1.0", path = "../stoop-platform" }
+tokio = { version = "1.55.0", features = ["sync", "time"] }
+tokio-util = "0.7.20"
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = "0.6.2"
 objc2 = "0.6.5"
+objc2-core-foundation = "0.3.2"
 objc2-av-foundation = "0.3.2"
+objc2-avf-audio = "0.3.2"
 objc2-foundation = "0.3.2"
 objc2-local-authentication = "0.3.2"
+objc2-speech = "0.3.2"
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["macros", "rt"] }
+
+[[test]]
+name = "system_voice"
+harness = false
 
 [lints]
 workspace = true

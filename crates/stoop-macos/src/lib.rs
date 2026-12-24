@@ -25,6 +25,7 @@ mod input;
 mod keymap;
 mod killswitch;
 mod permissions;
+mod reading;
 mod roles;
 mod screen;
 mod shortcuts;

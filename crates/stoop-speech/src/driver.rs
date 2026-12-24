@@ -25,7 +25,7 @@ use crate::judge::{Interruption, InterruptionJudge};
 use crate::resample::{StreamResampler, to_pcm16};
 use crate::turn::{TurnAction, TurnConfig, TurnEvent, TurnManager, Whose};
 use crate::vad::{VAD_FRAME_DURATION, VAD_SAMPLE_RATE, Vad, VadConfig, level_dbfs};
-use crate::voice::{SentenceSplitter, VoiceRouter, strip_tags};
+use crate::voice::{SentenceSplitter, VoiceRouter, strip_tags, tone};
 
 /// Audio kept for the turn model and for late starts.
 const RING: Duration = Duration::from_secs(10);
@@ -164,6 +164,8 @@ pub enum VoiceEvent {
         audio_end_ms: u32,
         heard_text: String,
         announcement: bool,
+        /// The sentence that was cut, to find out how far it had got.
+        cut: Option<Cut>,
     },
     ReplyStarted,
     /// Reply text as the model generates it, ahead of the audio.
@@ -365,11 +367,13 @@ impl VoiceLoop {
             awaiting: false,
             current: None,
             cut_announcement: false,
+            aloud: VecDeque::new(),
+            cut: None,
             captions: VecDeque::new(),
             uncaptioned: String::new(),
             says: VecDeque::new(),
             saying: None,
-            cut: None,
+            cut_off: None,
             reviewing: false,
             respond: false,
             held_turn: false,
@@ -537,11 +541,13 @@ impl Tts {
         router.begin_reply();
         tokio::spawn(async move {
             while let Some(sentence) = rx.recv().await {
-                let voice = router.route(&sentence);
-                let spoken = if voice.expressive_tags {
-                    sentence.clone()
+                let mut voice = router.route(&sentence);
+                let (sentence, spoken) = if voice.expressive_tags {
+                    (sentence.clone(), sentence)
                 } else {
-                    strip_tags(&sentence)
+                    let (tone, rest) = tone(&sentence);
+                    voice.tone = tone.to_owned();
+                    (rest.to_owned(), strip_tags(rest))
                 };
                 if spoken.trim().is_empty() {
                     continue;
@@ -607,6 +613,20 @@ impl Tts {
     }
 }
 
+/// A sentence, and so much of its sound as was played, at 16 kHz.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cut {
+    pub text: String,
+    pub sound: Vec<f32>,
+}
+
+/// A sentence that is playing or about to.
+struct Aloud {
+    start: u64,
+    text: String,
+    sound: Vec<f32>,
+}
+
 struct Runner {
     vad: Vad,
     tm: TurnManager,
@@ -643,6 +663,9 @@ struct Runner {
     current: Option<bool>,
     /// The last flush cut off an announcement.
     cut_announcement: bool,
+    /// The sentences that were not played to the end.
+    aloud: VecDeque<Aloud>,
+    cut: Option<Cut>,
     /// Text waiting for its audio to start playing: (sink position, text).
     captions: VecDeque<(u64, String)>,
     /// Model-mode reply text not yet followed by audio.
@@ -650,7 +673,7 @@ struct Runner {
     says: VecDeque<String>,
     /// The announcement being said, and the one that whoever talks now cut off.
     saying: Option<String>,
-    cut: Option<String>,
+    cut_off: Option<String>,
     /// A user turn was handed to the application, which has not yet said
     /// whether the announcements still stand.
     reviewing: bool,
@@ -870,7 +893,13 @@ impl Runner {
             return Ok(());
         }
         if !caption.is_empty() {
+            let played = self.played;
+            self.aloud.retain(|a| a.start + a.sound.len() as u64 > played);
+            self.aloud.push_back(Aloud { start: self.written, text: caption.clone(), sound: Vec::new() });
             self.captions.push_back((self.written, caption));
+        }
+        if let Some(a) = self.aloud.back_mut() {
+            a.sound.extend_from_slice(&y);
         }
         self.sink.push(&y)?;
         let start = self.written;
@@ -910,7 +939,7 @@ impl Runner {
             }
             TurnAction::EndUserTurn => {
                 self.forwarding = false;
-                self.cut = None;
+                self.cut_off = None;
                 self.send(RealtimeCommand::Commit).await?;
                 // The session refuses a new response until the cancelled one
                 // reports done; the turn waits for it instead of being lost.
@@ -935,7 +964,7 @@ impl Runner {
             TurnAction::DiscardUserAudio => {
                 self.forwarding = false;
                 self.send(RealtimeCommand::ClearAudio).await?;
-                let cut = self.cut.take();
+                let cut = self.cut_off.take();
                 self.emit(VoiceEvent::UserAudioDiscarded { resumes: cut.is_some() });
                 if let Some(text) = cut {
                     self.says.push_front(text);
@@ -1004,14 +1033,26 @@ impl Runner {
                     })
                     .await?;
                 }
+                let cut = self.cut.take();
                 self.emit(VoiceEvent::Interrupted {
                     audio_end_ms,
                     heard_text,
                     announcement,
+                    cut,
                 });
             }
         }
         Ok(())
+    }
+
+    /// The sentence that is playing now, as far as it was heard.
+    fn cut(&mut self) -> Option<Cut> {
+        let played = self.played;
+        let a = std::mem::take(&mut self.aloud).into_iter().find(|a| (a.start..a.start + a.sound.len() as u64).contains(&played))?;
+        let heard = usize::try_from(played - a.start).ok()?;
+        let mut sound = Vec::new();
+        StreamResampler::new(REALTIME_SAMPLE_RATE, 16_000).ok()?.push(&a.sound[..heard], &mut sound);
+        Some(Cut { text: a.text, sound })
     }
 
     /// Stops whatever is playing at once.
@@ -1019,6 +1060,7 @@ impl Runner {
         self.sink.flush_now();
         self.played = self.sink.played_samples();
         self.written = self.played;
+        self.cut = self.cut();
         self.echo.flushed(self.played);
         if let Some(rs) = &mut self.play_rs {
             rs.reset();
@@ -1028,7 +1070,7 @@ impl Runner {
         }
         self.reply_cancel.cancel();
         self.cut_announcement = self.current.take() == Some(true);
-        self.cut = self.saying.take().filter(|_| self.cut_announcement);
+        self.cut_off = self.saying.take().filter(|_| self.cut_announcement);
         self.captions.clear();
         self.uncaptioned.clear();
     }
@@ -1364,7 +1406,7 @@ mod tests {
                 model: "tts".into(),
                 voice: None,
                 language: "en".into(),
-                expressive_tags: false,
+                expressive_tags: false, style: String::new(), tone: String::new(),
             };
             SpeechOutput::Tts {
                 tts: Arc::new(ToneTts),
@@ -1645,7 +1687,7 @@ mod tests {
             model: "tts".into(),
             voice: None,
             language: "en".into(),
-            expressive_tags: false,
+            expressive_tags: false, style: String::new(), tone: String::new(),
         };
         let mut rig = Rig::start_with(SpeechOutput::Tts {
             tts: Arc::new(ToneTts),
@@ -1682,10 +1724,13 @@ mod tests {
         let e = rig
             .wait_for(|e| matches!(e, VoiceEvent::Interrupted { .. }))
             .await;
-        let VoiceEvent::Interrupted { heard_text, .. } = e else {
+        let VoiceEvent::Interrupted { heard_text, cut, .. } = e else {
             unreachable!()
         };
         assert!(heard_text.starts_with("Hello"), "{heard_text:?}");
+        // One second of it was played, at whichever rate.
+        let cut = cut.expect("nothing was cut");
+        assert!(cut.text.starts_with("Hello") && cut.sound.len().abs_diff(16_000) < 800, "{:?} {}", cut.text, cut.sound.len());
         let cmds = rig.commands();
         let heard = cmds.iter().find_map(|c| match c {
             RealtimeCommand::Truncate {

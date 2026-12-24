@@ -286,9 +286,14 @@ pub(crate) fn active_pid() -> Option<i32> {
     let system = ax_system_wide();
     ax_set_timeout(&system, 0.25);
     let app = ax_attr(&system, "AXFocusedApplication").ok().flatten().and_then(ax_element)?;
+    ax_pid(&app)
+}
+
+/// The process an element belongs to.
+pub(crate) fn ax_pid(el: &AXUIElement) -> Option<i32> {
     let mut pid = 0;
     // SAFETY: `pid` is a valid out-pointer for the call.
-    let err = unsafe { app.pid(NonNull::from(&mut pid)) };
+    let err = unsafe { el.pid(NonNull::from(&mut pid)) };
     (err == AXError::Success && pid > 0).then_some(pid)
 }
 
