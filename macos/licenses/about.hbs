@@ -1,0 +1,14 @@
+Stoop is built with the work of many others. These are their licences. Where a crate
+offers a choice, the one shown here applies. The source of every crate
+is at https://crates.io/crates/<name>.
+{{#each licenses}}
+
+==============================================================================
+{{{name}}}, for:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+==============================================================================
+
+{{{text}}}
+{{/each}}
