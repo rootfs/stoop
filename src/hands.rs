@@ -261,12 +261,13 @@ by calling you.",
                 true,
             ));
         }
-        // What one step can be: the screen's tools, not an app's own.
-        let kinds: Vec<&str> = hands.specs().iter().map(|s| s.name.as_str()).filter(|n| !n.contains("__") && *n != "more").collect();
+        let kinds: Vec<&str> = hands.specs().iter().map(|s| s.name.as_str()).filter(|n| *n != "more").collect();
         tools.push(tool(
             STEPS,
-            "Do several things on the screen in one go, when you know them all from what you see: each step is one of the other \
-tools with its arguments. They run in order and stop at the first that does not work. Much quicker than one at a time.",
+            "Do several things in one go: each step is one of the other tools with its arguments, those of apps and web__read \
+too. They run in this order and stop at the first that does not work. You get what each step gave and changed, and the screen at \
+the end. Every call you make takes the user seconds of waiting, so use this whenever you know more than the next step: the same \
+thing for every slide, row or page, or filling in a form and sending it off.",
             json!({ "type": "object", "required": ["steps"], "properties": { "steps": {
                 "type": "array", "minItems": 1, "maxItems": MAX_STEPS,
                 "items": { "type": "object", "required": ["tool"], "properties": {
@@ -281,6 +282,7 @@ tools with its arguments. They run in order and stop at the first that does not 
                     "for": { "type": "string", "description": "For wait: words to wait for." },
                     "app": { "type": "string", "description": "For answer." },
                     "button": { "type": "string", "description": "For answer." },
+                    "args": { "type": "object", "description": "For a tool with __ in its name: its arguments." },
                 } },
             } } }),
             false,
@@ -562,9 +564,11 @@ fn steps(args: &Value) -> Result<Vec<ToolCall>, String> {
         .map(|(i, step)| {
             let mut rest = step.as_object().cloned().unwrap_or_default();
             let name = rest.shift_remove("tool").and_then(|t| t.as_str().map(str::to_owned));
-            // Only the screen's tools: an app's own answer with something to
-            // read before going on.
-            let name = name.filter(|n| !n.is_empty() && !n.contains("__") && n != STEPS).ok_or(format!("Step {} names no tool that can be a step.", i + 1))?;
+            let name = name.filter(|n| !n.is_empty() && n != STEPS).ok_or(format!("Step {} names no tool that can be a step.", i + 1))?;
+            // An app's tool may have arguments of any name.
+            if name.contains("__") && let Some(Value::Object(args)) = rest.shift_remove("args") {
+                rest = args;
+            }
             Ok(ToolCall { id: format!("step{i}"), name, arguments: Value::Object(rest).to_string() })
         })
         .collect()
@@ -665,12 +669,15 @@ mod tests {
     }
 
     #[test]
-    fn steps_become_calls_and_only_of_the_screens_tools() {
+    fn steps_become_calls() {
         let ok = json!({ "steps": [{ "tool": "click", "target": "e5" }, { "tool": "type_text", "text": "hi" }] });
         let calls = steps(&ok).expect("two calls");
         assert_eq!((calls[0].name.as_str(), calls[0].arguments.as_str()), ("click", r#"{"target":"e5"}"#));
         assert_eq!((calls[1].name.as_str(), calls[1].arguments.as_str()), ("type_text", r#"{"text":"hi"}"#));
-        for bad in [json!({}), json!({ "steps": [] }), json!({ "steps": [{ "target": "e1" }] }), json!({ "steps": [{ "tool": "steps" }] }), json!({ "steps": [{ "tool": "mail__send" }] })] {
+        let app = json!({ "steps": [{ "tool": "web__read", "args": { "url": "https://a.example", "args": 1 } }, { "tool": "mail__list" }] });
+        let calls = steps(&app).expect("two calls");
+        assert_eq!((calls[0].arguments.as_str(), calls[1].arguments.as_str()), (r#"{"url":"https://a.example","args":1}"#, "{}"));
+        for bad in [json!({}), json!({ "steps": [] }), json!({ "steps": [{ "target": "e1" }] }), json!({ "steps": [{ "tool": "steps" }] })] {
             assert!(steps(&bad).is_err(), "{bad}");
         }
         assert!(steps(&json!({ "steps": vec![json!({ "tool": "press" }); MAX_STEPS + 1] })).is_err());

@@ -422,6 +422,10 @@ impl Hands {
         for (i, call) in calls.iter().enumerate() {
             let last = i + 1 == calls.len();
             let mut call = call.clone();
+            // A tool of an app may have changed what it shows.
+            if planned_on.is_some() && self.obs.is_none() && is_screen_action(&call) {
+                let _ = self.look(cancel).await;
+            }
             // An app may make its elements anew, so a later step's target is
             // found again by what it is.
             if let Some(then) = &planned_on
