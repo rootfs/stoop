@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSFont, NSTextView};
+use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSColor, NSFont, NSTextView};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use crate::notice;
@@ -14,6 +14,8 @@ pub fn accepted(mtm: MainThreadMarker) -> Result<bool> {
     }
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    // Until then VoiceOver finds no window.
+    app.finishLaunching();
     let alert = NSAlert::new(mtm);
     alert.setMessageText(ns_string!("Stoop is a research project. Use it at your own risk."));
     alert.setInformativeText(ns_string!(
@@ -23,6 +25,7 @@ pub fn accepted(mtm: MainThreadMarker) -> Result<bool> {
     scroll.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(460.0, 300.0)));
     if let Some(text) = scroll.documentView().and_then(|v| v.downcast::<NSTextView>().ok()) {
         text.setEditable(false);
+        text.setTextColor(Some(&NSColor::textColor()));
         text.setFont(Some(&NSFont::systemFontOfSize(12.0)));
         text.setTextContainerInset(NSSize::new(6.0, 8.0));
         text.setString(&NSString::from_str(&notice::text()));
