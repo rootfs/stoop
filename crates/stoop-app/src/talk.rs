@@ -1093,7 +1093,7 @@ pub async fn run(
                 },
                 Some(c) = called_rx.recv() => {
                     let Some(d) = &doze else { continue };
-                    let Some(rest) = d.called(&c.text) else { continue };
+                    let Some(rest) = (if c.done { d.called(&c.text) } else { d.called_so_far(&c.text) }) else { continue };
                     if d.dozing() {
                         d.set(false);
                         tracing::info!("woken");
