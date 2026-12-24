@@ -229,7 +229,7 @@ async fn ask(first: &str, config: Config) -> Result<()> {
         let cancel = CancellationToken::new();
         let (_steer, steer) = mpsc::unbounded_channel();
         let silent = tokio::sync::watch::channel(false).1;
-        let job = Job { request: Request::Text(words), steer, cancel: cancel.clone(), user_speaking: silent, platform: platform.clone(), ui: ui.clone() };
+        let job = Job { request: Request::Text(words), steer, cancel: cancel.clone(), went_on: Arc::default(), user_speaking: silent, platform: platform.clone(), ui: ui.clone() };
         let running = assistant.run(job);
         tokio::pin!(running);
         let outcome = tokio::select! {
