@@ -22,7 +22,7 @@ add() {
   printf '\n%s\n%s\n%s\n\n' "$(printf '=%.0s' {1..78})" "$1" "$(printf '=%.0s' {1..78})" >>"$all"
   cat "$2" >>"$all"
 }
-deps="$(ls -dt "$built"/build/mlx-sys*/*/out/build/_deps "$built"/build/mlx-sys*/out/build/_deps 2>/dev/null | head -1)"
+deps="$(find "$built/build" -type d -path '*/mlx-sys*/out/build/_deps' -prune -exec test -f {}/mlx-src/LICENSE \; -print | sort | tail -1)"
 [[ -n "$deps" ]] || { echo "the sources of MLX were not found in $built" >&2; exit 1; }
 add "MLX" "$deps/mlx-src/LICENSE"
 add "metal-cpp" "$deps/metal_cpp-src/LICENSE.txt"
