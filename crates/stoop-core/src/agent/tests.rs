@@ -54,6 +54,8 @@ struct World {
     keys_bring_over: Vec<AppWindow>,
     /// What is under every point.
     under: Option<Under>,
+    /// What the next keys show, one after the other.
+    pages: Mutex<VecDeque<ElementTree>>,
     /// The windows left out of the last picture of all there is.
     left_out: Mutex<Vec<u64>>,
 }
@@ -237,6 +239,9 @@ impl InputSynth for Input {
     }
     async fn keys(&self, op: KeyOp) -> Result<()> {
         self.0.log(format!("keys {op:?}"));
+        if let Some(page) = self.0.pages.lock().unwrap().pop_front() {
+            *self.0.tree.lock().unwrap() = Some(page);
+        }
         let (over, new) = (self.0.overlays.clone(), self.0.keys_bring_over.clone());
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
@@ -2298,6 +2303,44 @@ async fn several_steps_run_in_one_go_until_one_does_not_go_as_planned() {
     let a = h.act_all(&steps, &cancel).await;
     assert_eq!(world.executed().len(), 3, "nothing after the step that failed");
     assert!(a.text.contains("1 more step was not run"), "{}", a.text);
+}
+
+#[tokio::test]
+async fn a_long_text_is_read_page_by_page_in_one_go() {
+    let cancel = CancellationToken::new();
+    let page = |n: u32| mail_tree((0..40).map(|i| element(3 + i, "text", &format!("page {n} line {i}"), false, None)).collect());
+    let r = rig_on(World { pages: Mutex::new([page(2), page(3)].into()), ..Default::default() }, vec![], Effect::Edit, true, page(1));
+    let world = r.world.clone();
+    let mut h = Hands::new(r.agent).await;
+    h.begin("read it to me");
+    let down = || call("press", r#"{"keys":["pagedown"]}"#);
+    let a = h.act_all(&[down(), down(), down(), down(), down(), call("press", r#"{"keys":["home"]}"#)], &cancel).await;
+    assert!((0..40).all(|i| a.text.contains(&format!("page 2 line {i}")) && a.text.contains(&format!("page 3 line {i}"))), "{}", a.text);
+    assert_eq!(a.text.matches("there is no more of it").count(), 2, "{}", a.text);
+    assert_eq!(world.executed().len(), 4, "two pages, one more to see that it ends, and what came after: {:?}", world.executed());
+}
+
+#[tokio::test]
+async fn waiting_ends_early_only_where_nothing_moves() {
+    let cancel = CancellationToken::new();
+    let r = rig(vec![], Effect::Edit, true, mail_tree(vec![]));
+    let world = r.world.clone();
+    let mut h = Hands::new(r.agent).await;
+    h.begin("send it");
+    let wait = call("wait", r#"{"for":"Sent"}"#);
+    let start = std::time::Instant::now();
+    let a = h.act(&wait, &cancel).await;
+    assert!(a.text.starts_with("Failed: it did not come") && start.elapsed().as_secs() < 5, "{:?} {}", start.elapsed(), a.text);
+
+    tokio::spawn(async move {
+        for n in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let says = if n == 19 { "Sent".into() } else { format!("Sending {n}") };
+            *world.tree.lock().unwrap() = Some(mail_tree(vec![element(9, "text", &says, false, None)]));
+        }
+    });
+    let a = h.act(&wait, &cancel).await;
+    assert!(a.text.starts_with("It is there."), "{}", a.text);
 }
 
 #[tokio::test]

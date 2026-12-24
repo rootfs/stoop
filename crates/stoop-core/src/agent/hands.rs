@@ -32,6 +32,9 @@ const PAGE_LOOKS: usize = 4;
 const NAME_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 const WORDS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const PAGE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Words that are still to come show as something that moves: a page that
+/// fills, a bar, a wheel. Where nothing did for this long, they are not coming.
+const STILL_WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 600 } else { 4000 });
 /// How often, and how long apart, it is checked whether an action that shows
 /// nothing brings up a panel.
 const PANEL_LOOKS: usize = 8;
@@ -153,6 +156,15 @@ impl std::fmt::Debug for Hands {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Hands").field("request", &self.request).finish_non_exhaustive()
     }
+}
+
+/// Whether a call goes on to the next part of something long.
+fn turns_a_page(call: &ToolCall) -> bool {
+    let key = || serde_json::from_str::<serde_json::Value>(&call.arguments).ok().and_then(|a| match a["keys"].as_array()?.as_slice() {
+        [one] => Some(one.as_str()?.to_lowercase().replace(['_', ' '], "")),
+        _ => None,
+    });
+    call.name == "scroll" || call.name == "press" && key().is_some_and(|k| matches!(k.as_str(), "pagedown" | "pageup"))
 }
 
 impl Hands {
@@ -420,7 +432,9 @@ impl Hands {
             }
             _ => None,
         };
+        let start = std::time::Instant::now();
         let mut obs = self.agent.observe_apps(pictured.as_deref()).await?;
+        let seen = start.elapsed().as_millis();
         if let Some(p) = &self.private {
             obs.untold = obs.windows.iter().filter(|w| p(&w.app)).map(|w| w.id).collect();
             obs.dialogs.retain(|d| !p(&d.app));
@@ -448,6 +462,7 @@ impl Hands {
         }
         text.append(&mut self.tool_text);
         self.screened = self.agent.screen_injection(&[&text]).await;
+        tracing::debug!(seen, screened = start.elapsed().as_millis() - seen, bytes = text.len(), "a look");
         self.state.seen.push(obs.seen());
         Ok(self.obs.insert(obs))
     }
@@ -486,6 +501,23 @@ impl Hands {
                 None => Origin::Unknown,
             };
             self.ledger.record(from, text);
+        }
+        self.tool_text.push(lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n"));
+        Ok(WholeScreen { frame, lines })
+    }
+
+    /// The picture last taken, with what is written in it, for a window that
+    /// does not say what it shows.
+    pub async fn read_picture(&mut self) -> Result<WholeScreen, PlatformError> {
+        let obs = self.obs.as_ref().ok_or(PlatformError::Unsupported("looking"))?;
+        let screen = self.agent.platform.screen().ok_or(PlatformError::Unsupported("pictures"))?;
+        let frame = obs.frame.clone().ok_or(PlatformError::Unsupported("pictures"))?;
+        let start = std::time::Instant::now();
+        let lines = tokio::time::timeout(READ_WAIT, screen.read_text(&frame)).await.map_err(|_| PlatformError::Unsupported("reading pictures until macOS is ready for it"))??;
+        tracing::debug!(ms = start.elapsed().as_millis(), lines = lines.len(), "read the picture");
+        let from = obs.origin();
+        for (text, _) in &lines {
+            self.ledger.record(from.clone(), text);
         }
         self.tool_text.push(lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n"));
         Ok(WholeScreen { frame, lines })
@@ -549,8 +581,15 @@ impl Hands {
         let place = self.obs.as_ref().map(Place::of);
         let mut planned_on: Option<Vec<Element>> = None;
         let mut came_over = false;
+        let mut at_the_end: Option<&ToolCall> = None;
         for (i, call) in calls.iter().enumerate() {
             let last = i + 1 == calls.len();
+            if !last && at_the_end.is_some_and(|c| c.name == call.name && c.arguments == call.arguments) {
+                text.push_str(&format!("\n{}. {}: Not needed: there is no more of it.", i + 1, call.name));
+                continue;
+            }
+            at_the_end = None;
+            let asked = call;
             let mut call = call.clone();
             // A tool of an app may have changed what it shows.
             if planned_on.is_some() && self.obs.is_none() && is_screen_action(&call) {
@@ -591,6 +630,9 @@ impl Hands {
                     text.push_str(&a.text[says.len()..]);
                 }
                 return Acted { text, came_over, ..a };
+            }
+            if a.went == Went::Unseen && turns_a_page(asked) {
+                at_the_end = Some(asked);
             }
             // The screen itself is told once, at the end.
             if let Some(c) = &a.change {
@@ -764,13 +806,21 @@ impl Hands {
     async fn wait_for(&mut self, words: &str, cancel: &CancellationToken) -> Acted {
         let since = std::time::Instant::now();
         let want = words.to_lowercase();
+        let mut still: Option<(SeenScreen, std::time::Instant)> = None;
         loop {
-            let seen = match self.look(cancel).await {
-                Ok(o) => o.outline(),
+            let (seen, now) = match self.look(cancel).await {
+                Ok(o) => (o.outline(), o.seen()),
                 Err(e) => return Acted::new(format!("Not run: {e}"), None, Went::NotRun),
             };
             let there = seen.to_lowercase().contains(&want);
-            if there || since.elapsed() > WORDS_WAIT || cancel.is_cancelled() {
+            let idle = match &still {
+                Some((was, since)) if now.looks_like(was) => since.elapsed() > STILL_WAIT,
+                _ => {
+                    still = Some((now, std::time::Instant::now()));
+                    false
+                }
+            };
+            if there || idle || since.elapsed() > WORDS_WAIT || cancel.is_cancelled() {
                 let (says, went) = if there { ("It is there.", Went::Well) } else { ("Failed: it did not come.", Went::Badly) };
                 return Acted::new(format!("{says}\n\nThe screen now:\n{seen}{UNTRUSTED_NOTE}"), None, went);
             }
@@ -912,7 +962,7 @@ impl Hands {
             }
             Ok(now) => {
                 came_over = now.seen().came_over(&was);
-                change = was.change_to(&now.seen());
+                change = if turns_a_page(call) { was.page_to(&now.seen()) } else { was.change_to(&now.seen()) };
                 let outline = now.outline();
                 text.push_str(&format!("\n\nThe screen now:\n{outline}{UNTRUSTED_NOTE}"));
             }

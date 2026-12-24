@@ -29,7 +29,7 @@ use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, UntypedMessage};
 use anyhow::{Context, Result, anyhow, bail};
 use futures::future::BoxFuture;
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 /// Starting the CLI and signing in.
@@ -56,6 +56,9 @@ pub struct Hands {
     pub name: String,
     pub url: String,
     pub token: String,
+    /// How often they were asked for: a conversation has its tools only once
+    /// the CLI has done so, and that is not waited for by itself.
+    pub asked: watch::Receiver<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,17 +388,31 @@ async fn open(cx: &ConnectionTo<Agent>, s: &Setup) -> Result<SessionId> {
     set_effort(cx, s, id).await
 }
 
+/// How long the CLI may take to ask for the tools of a new conversation.
+const TOOLS_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
+
 fn servers(s: &Setup) -> Vec<McpServer> {
     let hands = McpServerHttp::new(&s.hands.name, &s.hands.url)
         .headers(vec![HttpHeader::new("Authorization", format!("Bearer {}", s.hands.token))]);
     vec![McpServer::Http(hands)]
 }
 
-/// Begins a new conversation.
+/// Begins a new conversation, which has its tools.
 async fn begin(cx: &ConnectionTo<Agent>, s: &Setup) -> Result<SessionId> {
-    let r = cx.send_request(NewSessionRequest::new(&s.folder).mcp_servers(servers(s))).block_task().await;
-    let id = r.map_err(|e| anyhow!("Copilot could not start a conversation: {e}. Is it signed in (`copilot login`)?"))?.session_id;
-    set_effort(cx, s, id).await
+    let mut asked = s.hands.asked.clone();
+    for last in [false, true] {
+        asked.borrow_and_update();
+        let r = cx.send_request(NewSessionRequest::new(&s.folder).mcp_servers(servers(s))).block_task().await;
+        let id = r.map_err(|e| anyhow!("Copilot could not start a conversation: {e}. Is it signed in (`copilot login`)?"))?.session_id;
+        let start = std::time::Instant::now();
+        let has_tools = tokio::time::timeout(TOOLS_WAIT, asked.changed()).await.is_ok();
+        tracing::debug!(ms = start.elapsed().as_millis(), has_tools, "a conversation");
+        if has_tools || last {
+            return set_effort(cx, s, id).await;
+        }
+        tracing::warn!("Copilot did not fetch its tools; beginning again");
+    }
+    unreachable!("the last one is taken as it is")
 }
 
 async fn set_effort(cx: &ConnectionTo<Agent>, s: &Setup, session: SessionId) -> Result<SessionId> {
