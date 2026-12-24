@@ -10,7 +10,9 @@ pub mod paths;
 #[cfg(target_os = "macos")]
 pub mod permissions;
 pub mod scope;
+pub mod speech;
 pub mod stack;
+mod stop;
 pub mod talk;
 pub mod term;
 pub mod wake;

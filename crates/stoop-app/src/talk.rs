@@ -41,16 +41,14 @@ use stoop_core::agent::{
 };
 use stoop_core::model::{
     ModelResult, RealtimeCaps, RealtimeCommand, RealtimeConfig,
-    RealtimeEvent, RealtimeModel, RealtimeSession, ResponseStatus, TurnDetector, Usage, Voice,
+    RealtimeEvent, RealtimeModel, RealtimeSession, ResponseStatus, Transcribe, TurnDetector, Usage, Voice, Words,
 };
-use stoop_models::stt::OpenAiStt;
-use stoop_models::OpenAiTts;
-use stoop_models::discovery::Kind;
 use stoop_platform::{
     AccessibilityTree, AppActions, Apps, Approval, Capabilities, DuplexAudio, InputSynth, KillSwitchTap, Permissions,
     Platform, ScreenCapture, UserPresence,
 };
 use stoop_speech::{SpeechOutput, VoiceControl, VoiceEvent, VoiceLoop, VoiceLoopConfig, VoiceRouter};
+use stoop_speech::voice::tone;
 
 use crate::stack::Stack;
 use crate::wake::Doze;
@@ -61,8 +59,6 @@ pub const STYLE: &str = "Speak in a calm, warm, friendly and steady voice, at an
 
 /// How to talk. [`TalkOptions::default`] is the `stoop talk` setup.
 pub struct TalkOptions {
-    /// TTS model id; the server's Qwen3-TTS (or any TTS) when `None`.
-    pub tts_model: Option<String>,
     /// The voice, one for every language.
     pub voice: String,
     /// How it speaks.
@@ -95,6 +91,15 @@ pub trait Brain: Send + Sync {
     async fn run(&self, job: Job) -> Outcome;
     /// The user cut in, having heard only this of what was being said.
     fn interrupted(&self, _heard: &str) {}
+    /// Tells better what they had heard, soon after.
+    fn heard_only(&self, _heard: &str) {}
+    /// Words of the next request that may well be others.
+    fn doubtful(&self, _words: &[String]) {}
+    /// Whether it has something to tell that nobody asked for just now. It is
+    /// asked for with [`Request::News`] when nobody speaks and nothing goes on.
+    fn has_news(&self) -> bool {
+        false
+    }
 }
 
 /// One request, with what it needs.
@@ -103,6 +108,9 @@ pub struct Job {
     /// What the user says meanwhile.
     pub steer: SteerReceiver,
     pub cancel: CancellationToken,
+    /// It is cancelled because the user had not finished: the next request is
+    /// this one and what they went on to say.
+    pub went_on: Arc<AtomicBool>,
     /// Whether the user is speaking. What they are saying may change what
     /// they asked for, so nothing should be changed meanwhile.
     pub user_speaking: watch::Receiver<bool>,
@@ -120,7 +128,6 @@ impl std::fmt::Debug for Job {
 impl Default for TalkOptions {
     fn default() -> Self {
         Self {
-            tts_model: None,
             voice: "vivian".into(),
             style: STYLE.into(),
             turn_detector: None,
@@ -136,7 +143,6 @@ impl Default for TalkOptions {
 impl std::fmt::Debug for TalkOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TalkOptions")
-            .field("tts_model", &self.tts_model)
             .field("voice", &self.voice)
             .field("style", &self.style)
             .field("reviewer", &self.reviewer.is_some())
@@ -230,6 +236,7 @@ pub(crate) struct TaskStart {
     pub id: u64,
     pub steer: SteerReceiver,
     pub cancel: CancellationToken,
+    pub went_on: Arc<AtomicBool>,
     /// Set once the task acts on the computer.
     pub acted: Arc<AtomicBool>,
 }
@@ -243,6 +250,7 @@ struct Running {
     instruction: String,
     steer: SteerSender,
     cancel: CancellationToken,
+    went_on: Arc<AtomicBool>,
     guidance: Vec<String>,
     /// The spoken turns it answers.
     turns: Vec<Turn>,
@@ -303,7 +311,7 @@ impl Conductor {
         self.next_id += 1;
         let (tx, rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let acted = Arc::new(AtomicBool::new(false));
+        let (acted, went_on) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         if !instruction.is_empty() {
             self.events.emit(TalkEvent::TaskStarted { task: id, instruction: instruction.clone() });
         }
@@ -312,12 +320,13 @@ impl Conductor {
             instruction,
             steer: tx,
             cancel: cancel.clone(),
+            went_on: went_on.clone(),
             guidance: Vec::new(),
             turns,
             acted: acted.clone(),
             heard: false,
         });
-        Some(TaskStart { id, steer: rx, cancel, acted })
+        Some(TaskStart { id, steer: rx, cancel, went_on, acted })
     }
 
     /// Whether the running task answers spoken turns and the user has
@@ -340,6 +349,7 @@ impl Conductor {
             return Vec::new();
         }
         let Some(r) = self.running.take() else { return Vec::new() };
+        r.went_on.store(true, Ordering::Release);
         r.cancel.cancel();
         if !r.instruction.is_empty() {
             self.events.emit(TalkEvent::TaskFinished { task: r.id, outcome: Outcome::Stopped(StopReason::Cancelled) });
@@ -368,6 +378,11 @@ impl Conductor {
             r.instruction = text.to_owned();
             self.events.emit(TalkEvent::TaskStarted { task: id, instruction: text.to_owned() });
         }
+    }
+
+    /// Ends the running task, which then says that it stopped.
+    fn stop(&mut self) -> bool {
+        self.running.as_ref().is_some_and(|r| { r.cancel.cancel(); true })
     }
 
     /// Passes guidance to the running task.
@@ -458,6 +473,8 @@ impl TalkUi {
 impl AgentUi for TalkUi {
     async fn say(&self, text: &str) {
         let _ = self.say.send((self.task, text.to_owned()));
+        // The voice has use for the tone it is said in, and nobody else.
+        let (_, text) = tone(text);
         self.events.emit(TalkEvent::TaskProgress { task: self.task, text: text.to_owned(), spoken: true });
         if let Ok(mut s) = self.said.lock() {
             if !s.is_empty() {
@@ -618,29 +635,30 @@ impl Platform for TalkPlatform {
 
 // ------------------------------------------------------------ helpers
 
-fn voice(model: &str, name: &str) -> Voice {
-    Voice { model: model.to_owned(), voice: Some(name.to_owned()), language: String::new(), expressive_tags: false }
+/// Each engine knows its own model.
+fn voice(name: &str, style: &str) -> Voice {
+    Voice { model: String::new(), voice: Some(name.to_owned()), language: String::new(), expressive_tags: false, style: style.to_owned(), tone: String::new() }
 }
 
 /// What turns speech into words.
 #[derive(Clone)]
-struct Ears(Arc<OpenAiStt>);
+struct Ears(Arc<dyn Transcribe>);
 
 impl Ears {
-    async fn hear(&self, speech: &[f32], before: &str) -> Result<String> {
-        Ok(self.0.transcribe(speech, before).await?)
+    async fn hear(&self, speech: &[f32], before: &str) -> Result<Words> {
+        Ok(self.0.hear(speech, before).await?)
     }
 
-    fn begin(&self, speech: Vec<f32>, before: &str) -> tokio::task::JoinHandle<String> {
+    fn begin(&self, speech: Vec<f32>, before: &str) -> tokio::task::JoinHandle<Words> {
         let (ears, before) = (self.clone(), before.to_owned());
         tokio::spawn(async move {
             let start = std::time::Instant::now();
-            let text = ears.hear(&speech, &before).await.unwrap_or_else(|e| {
+            let words = ears.hear(&speech, &before).await.unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "could not transcribe a turn");
-                String::new()
+                Words::default()
             });
             tracing::debug!(ms = start.elapsed().as_millis(), "transcribed");
-            text
+            words
         })
     }
 }
@@ -708,6 +726,21 @@ impl Spoken {
             self.texts.insert(turn, text);
         }
         false
+    }
+
+    /// The user said only to stop, in `turn`: whatever is going on ends, and
+    /// what they had just asked for is not begun. False if they said it to
+    /// nothing.
+    fn stop(&mut self, turn: u64, conductor: &mut Conductor) -> bool {
+        if self.guidance.remove(&turn) {
+            return conductor.stop();
+        }
+        let Some((turns, tx)) = self.tasks.values_mut().find(|(t, _)| t.contains(&turn)) else { return conductor.stop() };
+        for n in turns.iter() {
+            self.texts.insert(*n, String::new());
+        }
+        // A request of no words is over at once.
+        tx.take().is_some_and(|tx| tx.send(String::new()).is_ok())
     }
 
     /// Sends each waiting task the transcript of its turns once all are in.
@@ -779,7 +812,15 @@ impl RealtimeModel for Listener {
 pub enum Request {
     Spoken(SpokenRequest),
     Text(String),
+    /// The user said nothing: it is to tell what it has to tell.
+    News,
 }
+
+/// Stands for what the user said, of a task that they did not ask for.
+pub const NEWS: &str = "(news)";
+/// How often it is looked for news, and how long it has to be quiet first.
+const NEWS_LOOK: Duration = Duration::from_millis(250);
+const NEWS_QUIET: Duration = Duration::from_millis(1200);
 
 /// What tasks are run with.
 struct Tasks {
@@ -808,31 +849,18 @@ pub async fn run(
     cancel: CancellationToken,
 ) -> Result<()> {
     let em = Emitter(events);
-    let models = &stack.server.models;
-    let tts_model = match &opts.tts_model {
-        Some(m) => m.clone(),
-        None => {
-            let speech: Vec<_> = models.iter().filter(|m| m.kind == Kind::Speech).collect();
-            speech
-                .iter()
-                .find(|m| m.id.contains("Qwen3-TTS") && m.id.contains("CustomVoice"))
-                .or_else(|| speech.first())
-                .map(|m| m.id.clone())
-                .context("the model server offers no text-to-speech model")?
-        }
-    };
     let detector = match opts.turn_detector.take() {
         Some(d) => d,
         None => turn_detector().await?,
     };
-    let tts = Arc::new(OpenAiTts::new(stack.server.endpoint.clone()).in_style(&opts.style));
-    let router = VoiceRouter::new(voice(&tts_model, &opts.voice));
+    let tts = Arc::new(stack.speech.speaking.clone());
+    let router = VoiceRouter::new(voice(&opts.voice, &opts.style));
 
     let (say_tx, mut say_rx) = mpsc::unbounded_channel::<(u64, String)>();
     let (speaking_tx, speaking_rx) = watch::channel(false);
     let (turns_tx, turns_rx) = watch::channel(0u64);
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<TaskDone>();
-    let (heard_tx, mut heard_rx) = mpsc::unbounded_channel::<(u64, String)>();
+    let (heard_tx, mut heard_rx) = mpsc::unbounded_channel::<(u64, Words)>();
     let current = Arc::new(AtomicU64::new(0));
     let platform: Arc<dyn Platform> = Arc::new(TalkPlatform {
         inner: stack.platform.clone(),
@@ -843,8 +871,7 @@ pub async fn run(
             events: em.clone(),
         }),
     });
-    let recogniser = models.iter().find(|m| m.kind == Kind::Transcription).context("the model server offers no speech recogniser")?;
-    let ears = Ears(Arc::new(OpenAiStt::new(stack.server.endpoint.clone(), recogniser.id.clone(), None)));
+    let ears = Ears(Arc::new(stack.speech.hearing.clone()));
     let tasks = Tasks {
         platform,
         brain,
@@ -864,7 +891,12 @@ pub async fn run(
     let mut voiced: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
     let mut announcing = false;
     // The transcript of the turn so far, begun at a pause.
-    let mut early: Option<tokio::task::JoinHandle<String>> = None;
+    let mut early: Option<tokio::task::JoinHandle<Words>> = None;
+    // What the user has heard since they last spoke: whole sentences, and the
+    // one that is playing.
+    let (mut aloud, mut playing) = (String::new(), String::new());
+    // The last turn cut in on something, or came before it was answered.
+    let mut can_stop = false;
     // The words so far, for captions.
     let mut partial: Option<tokio::task::JoinHandle<()>> = None;
     // The user cut the assistant off: what it had still to say is stale.
@@ -876,6 +908,8 @@ pub async fn run(
     // This turn began while it dozed, so it may begin with the wake phrase.
     let mut sleepy = false;
     let (called_tx, mut called_rx) = mpsc::unbounded_channel::<Called>();
+    let mut news = tokio::time::interval(NEWS_LOOK);
+    let mut quiet_since = tokio::time::Instant::now();
 
     'session: loop {
         let rt = Listener.connect(RealtimeConfig::default()).await.context("starting the voice session")?;
@@ -897,6 +931,17 @@ pub async fn run(
             tokio::select! {
                 () = cancel.cancelled() => break None,
                 r = &mut voice_task => break Some(r),
+                _ = news.tick() => {
+                    let busy = conductor.running.is_some() || announcing || !voiced.is_empty() || early.is_some() || *tasks.user_speaking.borrow();
+                    if busy {
+                        quiet_since = tokio::time::Instant::now();
+                    } else if quiet_since.elapsed() >= NEWS_QUIET && !dozing() && tasks.brain.has_news() {
+                        let _ = conductor.settle();
+                        if let Some(t) = conductor.start(NEWS.into(), Vec::new()) {
+                            launch(&tasks, t, Request::News);
+                        }
+                    }
+                }
                 Some(e) = vrx.recv() => match e {
                     VoiceEvent::UserSpeaking => {
                         turn += 1;
@@ -913,7 +958,7 @@ pub async fn run(
                         partial = None;
                         let (transcript, called) = (early.take().unwrap_or_else(|| ears.begin(x, phrase(&doze))), called_tx.clone());
                         tokio::spawn(async move {
-                            let _ = called.send(Called { turn, text: transcript.await.unwrap_or_default(), done: true });
+                            let _ = called.send(Called { turn, text: transcript.await.unwrap_or_default().text, done: true });
                         });
                     }
                     VoiceEvent::UserAudio(x) => {
@@ -923,12 +968,13 @@ pub async fn run(
                         // Begun when they paused; they said nothing since.
                         let transcript = early.take().unwrap_or_else(|| ears.begin(x, &before));
                         tokio::spawn(async move {
-                            let text = transcript.await.unwrap_or_default();
-                            let _ = heard.send((at, text));
+                            let words = transcript.await.unwrap_or_default();
+                            let _ = heard.send((at, words));
                         });
                         // Announcements wait for this answer: what the user
                         // just said may have made them stale.
                         let mut turns = conductor.supersede();
+                        can_stop = cut_off || !turns.is_empty();
                         if turns.is_empty() && !std::mem::take(&mut cut_off) {
                             let _ = control.send(VoiceControl::Keep);
                         } else {
@@ -955,17 +1001,17 @@ pub async fn run(
                         if sleepy && partial.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
                             let (ears, hint, called) = (ears.clone(), phrase(&doze).to_owned(), called_tx.clone());
                             partial = Some(tokio::spawn(async move {
-                                if let Ok(text) = ears.hear(&x, &hint).await {
-                                    let _ = called.send(Called { turn, text, done: false });
+                                if let Ok(words) = ears.hear(&x, &hint).await {
+                                    let _ = called.send(Called { turn, text: words.text, done: false });
                                 }
                             }));
                         } else if opts.captions && partial.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
                             let (ears, before, em) = (ears.clone(), before.clone(), em.clone());
                             partial = Some(tokio::spawn(async move {
-                                if let Ok(text) = ears.hear(&x, &before).await
-                                    && !text.is_empty()
+                                if let Ok(words) = ears.hear(&x, &before).await
+                                    && !words.text.is_empty()
                                 {
-                                    em.emit(TalkEvent::UserPartial { turn, text });
+                                    em.emit(TalkEvent::UserPartial { turn, text: words.text });
                                 }
                             }));
                         }
@@ -984,11 +1030,11 @@ pub async fn run(
                         }
                         let (words, em, shown) = (ears.begin(x, &before), em.clone(), opts.captions);
                         early = Some(tokio::spawn(async move {
-                            let text = words.await.unwrap_or_default();
-                            if shown && !text.is_empty() {
-                                em.emit(TalkEvent::UserPartial { turn, text: text.clone() });
+                            let words = words.await.unwrap_or_default();
+                            if shown && !words.text.is_empty() {
+                                em.emit(TalkEvent::UserPartial { turn, text: words.text.clone() });
                             }
-                            text
+                            words
                         }));
                     }
                     VoiceEvent::UserAudioDiscarded | VoiceEvent::UserTurnEnded { .. } if dozing() => {}
@@ -1004,19 +1050,35 @@ pub async fn run(
                             let _ = conductor.heard_speech(task);
                         }
                         recall(&mut before, &format!("Assistant: {text}"));
+                        add(&mut aloud, &std::mem::replace(&mut playing, text.clone()));
                         em.emit(TalkEvent::AssistantSpeaking { text, source: speaker(announcement) });
                     }
-                    VoiceEvent::Interrupted { heard_text, announcement, .. } => {
+                    VoiceEvent::Interrupted { heard_text, announcement, cut, .. } => {
                         if announcement && !std::mem::take(&mut announcing) {
                             voiced.pop_front();
                         }
                         cut_off = true;
-                        tasks.brain.interrupted(&heard_text);
+                        playing.clear();
+                        let earlier = std::mem::take(&mut aloud);
+                        let so_far = |last: &str| { let mut all = earlier.clone(); add(&mut all, last); all };
+                        tasks.brain.interrupted(&so_far(&heard_text));
+                        // Guessed from the time it took. Its sound tells.
+                        if let Some(cut) = cut {
+                            let (ears, brain) = (ears.clone(), tasks.brain.clone());
+                            tokio::spawn(async move {
+                                if let Ok(words) = ears.hear(&cut.sound, "").await {
+                                    let mut all = earlier;
+                                    add(&mut all, stoop_voice::split_at_heard(&cut.text, &words.text).0);
+                                    brain.heard_only(&all);
+                                }
+                            });
+                        }
                         em.emit(TalkEvent::Interrupted { heard_text, source: speaker(announcement) });
                     }
                     // The turn it let pass was answered with nothing.
                     VoiceEvent::ReplyFinished { announcement: false } if dozing() => {}
                     VoiceEvent::ReplyFinished { announcement } => {
+                        add(&mut aloud, &std::mem::take(&mut playing));
                         if announcement && !std::mem::take(&mut announcing) {
                             voiced.pop_front();
                         }
@@ -1031,7 +1093,7 @@ pub async fn run(
                 },
                 Some(c) = called_rx.recv() => {
                     let Some(d) = &doze else { continue };
-                    let Some(rest) = d.called(&c.text) else { continue };
+                    let Some(rest) = (if c.done { d.called(&c.text) } else { d.called_so_far(&c.text) }) else { continue };
                     if d.dozing() {
                         d.set(false);
                         tracing::info!("woken");
@@ -1081,7 +1143,7 @@ pub async fn run(
                     }
                     spoken.done(d.id);
                 }
-                Some((at, mut text)) = heard_rx.recv() => {
+                Some((at, Words { mut text, doubtful })) = heard_rx.recv() => {
                     // Called though it is awake: that is how people begin.
                     if let Some(rest) = doze.as_ref().and_then(|d| d.called(&text)) {
                         text = rest;
@@ -1092,6 +1154,15 @@ pub async fn run(
                     if !text.is_empty() {
                         recall(&mut before, &format!("User: {text}"));
                         em.emit(TalkEvent::UserTranscript { turn: at, text: text.clone() });
+                        aloud.clear();
+                    }
+                    if crate::stop::means_stop(&text) && (can_stop || conductor.running.is_some()) && spoken.stop(at, &mut conductor) {
+                        tracing::info!("told to stop");
+                        continue;
+                    }
+                    if !doubtful.is_empty() {
+                        tracing::info!(words = doubtful.len(), "not sure of all names");
+                        tasks.brain.doubtful(&doubtful);
                     }
                     if !spoken.heard(at, text.clone()) {
                         spoken.deliver(&mut conductor);
@@ -1132,6 +1203,17 @@ pub async fn run(
 
 fn speaker(announcement: bool) -> Speaker {
     if announcement { Speaker::Task } else { Speaker::Reply }
+}
+
+/// Another sentence that was heard.
+fn add(all: &mut String, sentence: &str) {
+    let sentence = sentence.trim();
+    if !sentence.is_empty() {
+        if !all.is_empty() {
+            all.push(' ');
+        }
+        all.push_str(sentence);
+    }
 }
 
 /// Characters of the conversation that the recogniser is given, to tell apart
@@ -1175,8 +1257,8 @@ fn launch(tasks: &Tasks, t: TaskStart, request: Request) {
     });
     let done = tasks.done.clone();
     let brain = tasks.brain.clone();
-    let TaskStart { id, steer, cancel, .. } = t;
-    let job = Job { request, steer, cancel, user_speaking: tasks.user_speaking.clone(), platform: tasks.platform.clone(), ui: ui.clone() };
+    let TaskStart { id, steer, cancel, went_on, .. } = t;
+    let job = Job { request, steer, cancel, went_on, user_speaking: tasks.user_speaking.clone(), platform: tasks.platform.clone(), ui: ui.clone() };
     tokio::spawn(async move {
         let outcome = brain.run(job).await;
         let (said, usage) = ui.take();
@@ -1218,6 +1300,29 @@ mod tests {
     fn a_web_address_is_spoken_as_its_site() {
         assert_eq!(without_addresses("open https://www.example.com/a?b=c in Safari"), "open example.com in Safari");
         assert_eq!(without_addresses("send the email"), "send the email");
+    }
+
+    #[test]
+    fn stop_ends_what_goes_on_and_what_was_just_asked_for() {
+        // Said to a task that was heard or has acted.
+        let mut c = Conductor::new(Emitter(None));
+        let t = c.start("tell a story".into(), Vec::new()).unwrap();
+        let mut spoken = Spoken::default();
+        spoken.guidance(2);
+        assert!(spoken.stop(2, &mut c) && t.cancel.is_cancelled());
+        assert!(!t.went_on.load(Ordering::Relaxed), "they are done with it");
+
+        // Said right after a request: that is not begun, though its words are in.
+        let mut c = Conductor::new(Emitter(None));
+        let mut spoken = Spoken::default();
+        let clip: Arc<[u8]> = Vec::new().into();
+        let _ = c.start(String::new(), vec![(1, clip.clone()), (2, clip)]).unwrap();
+        let mut words = spoken.expect(1, vec![1, 2]);
+        assert!(!spoken.heard(1, "Send it to Dana.".into()));
+        assert!(spoken.stop(2, &mut c));
+        assert_eq!(words.try_recv().unwrap(), "");
+
+        assert!(!Spoken::default().stop(3, &mut Conductor::new(Emitter(None))), "nothing to stop");
     }
 
     #[test]
@@ -1292,7 +1397,7 @@ mod tests {
 
         // Still unheard and still running: the next words supersede it too.
         let mut turns = c.supersede();
-        assert!(t2.cancel.is_cancelled());
+        assert!(t2.cancel.is_cancelled() && t2.went_on.load(Ordering::Relaxed));
         turns.push((3, clip(3)));
         let t3 = c.start(String::new(), turns).unwrap();
         let mut all = spoken.expect(t3.id, vec![1, 2, 3]);

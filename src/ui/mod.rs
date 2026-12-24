@@ -166,6 +166,7 @@ impl App {
                 s.does(d, now);
             }
         }
+        self.state.borrow_mut().is_beside(self.watch.at_work(), now);
         let drowsy = self.state.borrow_mut().drowsy(self.sleep_after, now);
         let phase = self.state.borrow().phase();
         // "Goodbye" is said to the end first.

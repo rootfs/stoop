@@ -27,7 +27,8 @@ safety = "full"
 countdown = 3
 
 # The voice, one for every language: vivian, serena, ryan, aiden, dylan, eric,
-# uncle_fu, ono_anna or sohee.
+# uncle_fu, ono_anna or sohee. Two with a + between them, such as "vivian+ryan",
+# make a voice in between. Or just ask: "speak more slowly from now on".
 voice = "vivian"
 # voice_style = "Speak in a calm, warm, friendly and steady voice, at an even, natural pace."
 
@@ -43,5 +44,18 @@ sleep_after = 60
 # more power, but a request can follow in the same breath.
 wake_phrase = ""
 
-# Where the speech server listens on this Mac.
-server_port = 8000
+# What Stoop hears and speaks with, the first choice first. The next one steps in
+# for one that is missing or fails:
+#   "stoop"   Qwen3 inside the app: lively, in many languages
+#   "server"  a voice server of your own, if you set one up at the end of this file
+#   "mac"     the plain voice and the dictation of macOS
+speech = ["stoop", "server", "mac"]
+
+# Any server with OpenAI's API for speech, on this Mac or elsewhere. It gets
+# everything you say and everything Stoop says. Its key goes into the keychain:
+#   security add-generic-password -a stoop -s "Stoop voice server" -w
+# [server]
+# url = "http://127.0.0.1:8000/v1"
+# hearing = "whisper-1"           # left out, it is found by what the server tells
+# speaking = "gpt-4o-mini-tts"
+# voice = "marin"                 # its name for the voice

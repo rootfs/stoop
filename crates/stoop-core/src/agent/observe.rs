@@ -20,8 +20,14 @@ const MAX_PASSAGE: usize = 1000;
 /// `MAX_TEXT`, so a wall of text cannot make every step slow.
 const PASSAGE_ROOM: usize = 6000;
 /// New lines quoted to say what an action did, and how much of each.
-const MAX_CHANGES: usize = 3;
-const MAX_CHANGE: usize = 80;
+const MAX_CHANGES: usize = 12;
+const MAX_CHANGE: usize = 300;
+/// Characters of them all.
+const CHANGES_ROOM: usize = 700;
+/// The same where a page was turned: all of it is what it was turned for, and
+/// going through a long text needs no look at each page.
+const PAGE_CHANGES: usize = 120;
+const PAGE_ROOM: usize = 4000;
 /// Most windows listed; the rest are far back and rarely wanted.
 pub const MAX_WINDOWS: usize = 12;
 const MAX_DIALOG: usize = 400;
@@ -39,6 +45,11 @@ pub struct Observation {
     pub untold: Vec<u64>,
     /// Messages that wait for an answer, in any app.
     pub dialogs: Vec<Dialog>,
+    /// Panels over the windows, of the system or of apps in the background.
+    /// The outline says nothing of what is in them.
+    pub over: Vec<AppWindow>,
+    /// Processes with such a panel whose controls are not named.
+    pub unnamed: Vec<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -50,6 +61,10 @@ pub enum ResolveError {
     #[error("no screenshot to resolve pixel coordinates against")]
     NoFrame,
 }
+
+/// A window of this size, in points, has more to it than so many words.
+const SMALL_WINDOW: f64 = 60_000.0;
+const SAYS_LITTLE: usize = 4;
 
 fn clip(s: &str) -> String {
     clip_to(s, MAX_TEXT)
@@ -91,6 +106,8 @@ fn clip_passage(role: &str, s: &str, room: &mut usize) -> String {
 #[derive(Debug, Clone)]
 pub struct SeenScreen {
     place: String,
+    /// The panels over the windows, by their numbers.
+    over: Vec<u64>,
     lines: Vec<String>,
     /// What the controls were set to, each with its name.
     values: Vec<String>,
@@ -101,16 +118,30 @@ pub struct SeenScreen {
 impl SeenScreen {
     /// Whether two screens say the same, whatever their pictures show.
     pub fn reads_like(&self, other: &Self) -> bool {
-        self.place == other.place && self.lines == other.lines && self.values == other.values
+        self.place == other.place && self.lines == other.lines && self.values == other.values && self.over == other.over
     }
 
     pub fn looks_like(&self, other: &Self) -> bool {
         self.reads_like(other) && self.picture == other.picture
     }
 
+    /// Whether something is over the windows here that was not in `before`.
+    pub fn came_over(&self, before: &Self) -> bool {
+        self.over.iter().any(|id| !before.over.contains(id))
+    }
+
     /// What an action did, by the screens before (`self`) and after it. None
     /// if only the picture changed, which the model can see.
     pub fn change_to(&self, after: &Self) -> Option<String> {
+        self.change(after, MAX_CHANGES, CHANGES_ROOM)
+    }
+
+    /// The same where the action was to turn a page.
+    pub fn page_to(&self, after: &Self) -> Option<String> {
+        self.change(after, PAGE_CHANGES, PAGE_ROOM)
+    }
+
+    fn change(&self, after: &Self, most: usize, mut room: usize) -> Option<String> {
         if self.looks_like(after) {
             return Some("Nothing on the screen changed.".into());
         }
@@ -123,8 +154,12 @@ impl SeenScreen {
             .iter()
             .chain(&after.values)
             .filter(|l| !before.contains(l))
-            .take(MAX_CHANGES)
-            .map(|l| format!("\"{}\"", clip_to(l, MAX_CHANGE)))
+            .take(most)
+            .map_while(|l| {
+                let l = clip_to(l, MAX_CHANGE.min(room));
+                room = room.saturating_sub(l.chars().count());
+                (l.chars().count() > 1).then(|| format!("\"{l}\""))
+            })
             .collect();
         (!new.is_empty()).then(|| format!("Now on the screen: {}.", new.join(", ")))
     }
@@ -321,7 +356,26 @@ impl Observation {
         let values = self.tree.iter().flat_map(|t| &t.elements).filter(|e| !e.secure && !is_prose(&e.role)).filter_map(|e| Some(format!("{}: {}", e.label, e.value.as_ref()?))).collect();
         let mut picture = DefaultHasher::new();
         self.frame.as_ref().map(|f| &f.encoded).hash(&mut picture);
-        SeenScreen { place: place.into_iter().flatten().collect::<Vec<_>>().join(", "), lines, values, picture: picture.finish() }
+        let mut over: Vec<u64> = self.over.iter().map(|w| w.id).collect();
+        over.sort_unstable();
+        SeenScreen { place: place.into_iter().flatten().collect::<Vec<_>>().join(", "), over, lines, values, picture: picture.finish() }
+    }
+
+    /// Whether the window in front keeps to itself what is in it, as those of
+    /// apps do that draw their own controls. Only a picture shows it then.
+    pub fn tells_little(&self) -> bool {
+        let (Some(app), Some(tree)) = (self.app(), &self.tree) else { return false };
+        let Some(w) = self.windows.iter().find(|w| w.app.pid == app.pid) else { return false };
+        // A page says more once it is there.
+        if w.frame.w * w.frame.h < SMALL_WINDOW || self.document_url().is_some_and(|u| u.starts_with("http")) {
+            return false;
+        }
+        let title = tree.window_title.as_deref().or(w.title.as_deref()).unwrap_or_default();
+        let says = |e: &Element| {
+            let words = |t: &str| !t.trim().is_empty() && t.trim() != title.trim();
+            words(&e.label) || e.value.as_deref().is_some_and(words)
+        };
+        tree.elements.iter().filter(|e| w.frame.contains(e.frame.center()) && says(e)).count() < SAYS_LITTLE
     }
 
     /// The compact outline sent to the model. Frames are in screenshot pixels.
@@ -353,6 +407,11 @@ impl Observation {
                 let _ = write!(s, " [{}]", clip(b));
             }
             s.push('\n');
+        }
+        let mut over: Vec<&str> = self.over.iter().map(|w| w.app.name.as_str()).collect();
+        over.dedup();
+        if !over.is_empty() {
+            let _ = writeln!(s, "Over the windows, and not among the elements below: a panel of {}", over.join(", of "));
         }
         if let Some(w) = self.tree.as_ref().and_then(|t| t.window_title.as_ref()).or(self.focus.window_title.as_ref()) {
             let _ = writeln!(s, "Window: {}", clip(w));
@@ -428,6 +487,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_window_that_keeps_to_itself_what_is_in_it_is_told_apart() {
+        let app = AppInfo { name: "Paint".into(), id: "test.paint".into(), pid: 7 };
+        let frame = Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 };
+        let at = |y: f64| Rect { x: 10.0, y, w: 50.0, h: 10.0 };
+        let with = |url: Option<&str>, frame: Rect, labels: &[&str]| Observation {
+            tree: Some(ElementTree {
+                app: app.clone(),
+                window_title: Some("Picture 1".into()),
+                document_url: url.map(Into::into),
+                elements: labels.iter().zip(1u32..).map(|(l, i)| el(i, "button", l, at(f64::from(i) * 12.0), false, None)).collect(),
+                truncated: false,
+            }),
+            windows: vec![AppWindow { id: 1, app: app.clone(), title: Some("Picture 1".into()), frame }],
+            ..Default::default()
+        };
+        assert!(with(None, frame, &["", "", "", "Picture 1"]).tells_little());
+        assert!(!with(None, frame, &["Open", "Save", "Print", "Close"]).tells_little());
+        assert!(!with(None, Rect { w: 300.0, h: 120.0, ..frame }, &["OK"]).tells_little(), "a small one has no more to say");
+        assert!(!with(Some("https://a.example/"), frame, &[]).tells_little(), "a page that is loading");
+    }
+
     fn obs() -> Observation {
         Observation {
             frame: Some(Frame {
@@ -454,6 +535,8 @@ mod tests {
             windows: Vec::new(),
             untold: Vec::new(),
             dialogs: Vec::new(),
+            over: vec![],
+            unnamed: vec![],
         }
     }
 
@@ -549,7 +632,7 @@ mod tests {
 
     #[test]
     fn a_screen_leaves_behind_only_what_is_not_known_from_earlier_ones() {
-        let mail = SeenScreen { place: "Mail".into(), lines: vec!["Inbox".into(), "Dinner is at 7".into(), "Dinner is at 7".into()], values: vec![], picture: 0 };
+        let mail = SeenScreen { place: "Mail".into(), over: vec![], lines: vec!["Inbox".into(), "Dinner is at 7".into(), "Dinner is at 7".into()], values: vec![], picture: 0 };
         let left = mail.left_behind(&HashSet::from(["Inbox"])).unwrap_or_default();
         assert!(left.contains("Mail") && left.ends_with(":]\nDinner is at 7"), "{left}");
         assert_eq!(mail.left_behind(&HashSet::from(["Inbox", "Dinner is at 7"])), None);

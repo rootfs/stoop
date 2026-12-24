@@ -1,5 +1,5 @@
 # Supply-chain policy: permissive licences only, no known-vulnerable or
-# yanked crates, crates only from crates.io.
+# yanked crates, crates only from crates.io, but for MLX.
 
 [graph]
 all-features = false
@@ -39,3 +39,4 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = ["https://github.com/OminiX-ai/OminiX-MLX"]

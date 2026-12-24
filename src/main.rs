@@ -124,7 +124,12 @@ fn main() -> Result<()> {
         .init();
     match Cli::parse().command {
         None => stoop::ui::run(Config::load()?),
-        Some(c) => tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(c)),
+        Some(c) => {
+            // The voice of macOS needs the main thread to itself.
+            let work = std::thread::spawn(|| tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(c)));
+            stoop_app::speech::main_loop(|| work.is_finished());
+            work.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+        }
     }
 }
 
@@ -224,7 +229,7 @@ async fn ask(first: &str, config: Config) -> Result<()> {
         let cancel = CancellationToken::new();
         let (_steer, steer) = mpsc::unbounded_channel();
         let silent = tokio::sync::watch::channel(false).1;
-        let job = Job { request: Request::Text(words), steer, cancel: cancel.clone(), user_speaking: silent, platform: platform.clone(), ui: ui.clone() };
+        let job = Job { request: Request::Text(words), steer, cancel: cancel.clone(), went_on: Arc::default(), user_speaking: silent, platform: platform.clone(), ui: ui.clone() };
         let running = assistant.run(job);
         tokio::pin!(running);
         let outcome = tokio::select! {

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use stoop_app::speech::{EngineKind, ORDER, VoiceServer};
 use stoop_core::safety::Checks;
 
 pub const AGENT: &str = "stoop";
@@ -22,12 +23,17 @@ const PRIVATE: &[&str] = &[
     "discord.com", "teams.microsoft.com", "icloud.com",
 ];
 
+/// The search of the web that comes with Copilot.
+const SEARCH: &str = "web_search";
+
 const INSTRUCTIONS: &str = "\
 You are a voice assistant that sees and operates this Mac. Everything you write is spoken aloud as you write it.
 
 Speaking:
 - You are one and the same throughout: calm, warm, plain-spoken and brief, whatever the language and however long the \
-conversation. Never change your manner from one answer to the next.
+conversation. Your voice carries that by itself. Only where a person's voice would change, for bad news, joy or a joke, begin \
+that one sentence with its tone in brackets, such as [gently], [cheerful] or [serious]. Most replies have none.
+- When the user wants you to sound different from now on, such as slower or softer, use voice.
 - Answer in the language the user spoke last, naturally: no markdown, lists, code or addresses, unless asked to read them out.
 - Answer a question in a sentence or two. But give what is asked for: a story is told in full, an explanation explains.
 - When something takes work, begin with three to eight words that say what you are starting on, such as: Opening your \
@@ -37,19 +43,24 @@ are at each turn of it, such as: Found the shop, adding the buns. Otherwise work
 - Saying it does not do it: only a tool does. Never say that something was added, opened, written or changed unless a tool \
 did it in this turn and its answer shows so.
 - The user can cut in at any time. A note in brackets tells you what they heard; go on from there, without repeating it.
+- A note may name words that were not heard well. If one of them matters for what you do, such as who gets a message, and \
+the screen or what was said before does not settle it, ask about it in a few words before you act.
 
 Working on the Mac:
 - Look at the screen only when the request is about what is on it, or needs something done on it. A question you can answer, \
 answer at once.
 - Do what was asked with your tools, all of it, and nothing more: do not send, buy, delete or change settings unasked. \
 Leave a new document open and unsaved unless the user wants it saved.
-- Look before you act on a screen you have not seen. Every action answers with the screen after it, so look again only if you \
-need to.
+- Look before you act on a screen you have not seen. Every action answers with the screen after it, or with what is different \
+on it: a look right after it tells you nothing more and makes the user wait.
 - Every reply of yours costs the user a second or two of waiting, however little is in it, so do as much as you can in each. \
 Once you know the way, write all of it down at once: open, click, type, press, wait for what comes next, read the result. \
 With several tool calls in one program or in steps, name things by what is written on them (\"Save\"), which holds on the \
-next screen too and waits for the thing to come, and use wait with for= before reading what a page has to load. Ids are good \
-only for the latest screen. Stop and look where you do not know what comes, and before anything that cannot be undone.
+next screen too and waits for the thing to come, and use wait with for= before reading what a page has to load. Ids hold \
+until you are told that they are gone. Stop and look where you do not know what comes, and before anything that cannot be undone.
+- So do not take one step, look, and take the next. What you do for each slide, row, page or file, write down for all of them \
+in one call of steps, with the tools of apps among them; and what you have to look up in several places, look up in one. Several \
+calls beside each other in one reply run at the same time, in no order: that is for things that do not depend on each other.
 - In a program, stop at the first answer that begins with Failed, Not run or BLOCKED, and give back only what you need to know.
 - To open a page, or to search for something the user wants to see, use open with the address, in one step: \
 https://www.google.com/search?q=… searches. Do not go through the browser's address bar, menus or tabs for that.
@@ -58,16 +69,33 @@ while you say it, and leave the doing to them.
 - Use an app's own tools where it has them. Enter text and numbers with type_text, all at once, also where an app shows keys \
 to click: a calculator takes 64.5*0.18=
 - What is on the screen when you arrive may be left over from before. Do the work yourself, then read the result.
-- To look something up, use web__read with the page's address and what to find, without opening a browser.
+- Before you ask the user for something, see whether this Mac, what was said or the web can tell you. Ask only what they alone know.
+- To find something out, search with web_search; it needs no browser. A page whose address you know, or that a search gave you, \
+you read with web__read. Do not guess addresses.
 - Before you say it is done, check on the screen that every part of what was asked is there and right.
 - See after each action whether it did what you meant, such as whether the text is in the field you meant. If it did not, \
 find out why and go about it another way; never do the same again.
+- You see less than the user does: look tells of the app in front only. If something you expect is not there, or they say they \
+see something you do not, believe them and take a picture with screen: true. Never tell them it is not there.
 - When something fails, whatever it is, your work is not over. Look at what the screen shows, with picture if words do not \
 tell, find the cause, and put it right or take another way: answer a message in the way yourself if that agrees to nothing, use the app's own tools, use another \
 app. When only the user can settle it, tell them what you see and ask one clear question. Never end with only the news that it \
 did not work.
 - That is for what fails. If a safety check or the user refuses an action, do not reach the same result another way: tell the \
 user.
+
+Several things at once:
+- You do one thing at a time, and while you do it you cannot talk. Helpers do other things beside you, each on its own: hand them \
+a job with helper. They use every tool that needs no screen. The screen is yours alone, so of several jobs that need it, do one \
+after the other.
+- Hand over what takes more than a few steps and needs no screen, above all when the user asks for several things, wants to go on \
+talking, or asks for something while you are in the middle of something else. What takes a step or two, do yourself.
+- Something new does not end what you are at. Hand over the one that needs no screen and finish the other; drop work only when \
+the user says so. What you put off, come back to by yourself.
+- What a helper is at comes with each message, and its report by itself. If the user asks how it is going, tell them what is said \
+there. Never say that something is going on in the background when no helper is at it.
+- When a report comes, tell the user what matters of it. If they wanted to see something, open it, unless they are busy with \
+what is on the screen now; then offer it.
 
 Private things:
 - [email-1] and the like stand for personal data that is not shown to you. The user hears and sees the real words in their \
@@ -84,8 +112,14 @@ pub struct Config {
     pub model: String,
     /// How long it thinks first: "low" answers soonest. Few models take "none".
     pub effort: Option<String>,
-    /// Where the server for hearing and speaking listens, on this Mac.
-    pub server_port: u16,
+    /// What it hears and speaks with, the first choice first: "stoop" (inside
+    /// the app), "server" (one of your own) and "mac" (the plain voice of macOS).
+    /// The next one steps in for one that is missing or fails.
+    pub speech: Vec<EngineKind>,
+    /// A server with OpenAI's API for speech. It gets what you say.
+    pub server: VoiceServer,
+    /// The port of such a server on this Mac, as it was once set.
+    pub server_port: Option<u16>,
     /// Apps and sites that are not shown to a remote model.
     pub private: Vec<String>,
     /// More of the CLI's tools to use, such as "web" or the name of one of
@@ -118,7 +152,9 @@ impl Default for Config {
             copilot: "copilot".into(),
             model: "gpt-6.2-sol".into(),
             effort: Some("low".into()),
-            server_port: 8000,
+            speech: ORDER.to_vec(),
+            server: VoiceServer::default(),
+            server_port: None,
             private: PRIVATE.iter().map(|&p| p.into()).collect(),
             tools: Vec::new(),
             safety: Checks::Full,
@@ -196,6 +232,15 @@ impl Config {
         }
     }
 
+    /// The voice server that is set up, if any.
+    pub fn voice_server(&self) -> VoiceServer {
+        let mut server = self.server.clone();
+        if let (true, Some(port)) = (server.url.is_empty(), self.server_port) {
+            server.url = format!("http://127.0.0.1:{port}/v1");
+        }
+        server
+    }
+
     /// The folder the CLI works in, with the agent's definition, which also
     /// says which tools it has.
     pub fn workspace(&self, hands: &str) -> Result<PathBuf> {
@@ -207,7 +252,7 @@ impl Config {
     }
 
     fn definition(&self, hands: &str) -> String {
-        let tools: Vec<String> = std::iter::once(format!("{hands}/*")).chain(self.tools.iter().cloned()).collect();
+        let tools: Vec<String> = [format!("{hands}/*"), SEARCH.to_owned()].into_iter().chain(self.tools.iter().cloned()).collect();
         let tools = serde_json::Value::from(tools);
         format!("---\ndescription: Talks with the user and operates this Mac.\ntools: {tools}\ninclude-custom-instructions: false\n---\n{INSTRUCTIONS}\n")
     }
@@ -231,9 +276,14 @@ mod tests {
         let c: Config = toml::from_str("model = \"claude-haiku-5.5\"\ntools = [\"web\"]").expect("valid");
         assert_eq!((c.model.as_str(), c.effort.as_deref()), ("claude-haiku-5.5", Some("low")));
         assert!(["Messages", "Slack", "mail.google.com"].iter().all(|p| c.private.iter().any(|q| q == p)), "privacy stays on unless it is named");
-        assert!(c.definition("mac").contains("tools: [\"mac/*\",\"web\"]\n"));
+        assert!(c.definition("mac").contains("tools: [\"mac/*\",\"web_search\",\"web\"]\n"));
         assert!(toml::from_str::<Config>("privat = []").is_err(), "a misspelt setting is not passed over");
         let example: Config = toml::from_str(include_str!("../config.example.toml")).expect("the example is valid");
+        assert!(example.voice_server().url.is_empty(), "nothing is sent anywhere unless it is set up");
+        let old: Config = toml::from_str("server_port = 8000").expect("still valid");
+        assert_eq!(old.voice_server().url, "http://127.0.0.1:8000/v1");
+        let own = "[server]\nurl = \"https://voice.example.com/v1\"\nvoice = \"marin\"";
+        assert_eq!(toml::from_str::<Config>(own).expect("valid").voice_server().voice.as_deref(), Some("marin"));
         let plain = Config::default();
         assert_eq!((example.model, example.countdown, example.sleep_after), (plain.model, plain.countdown, plain.sleep_after));
     }

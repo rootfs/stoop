@@ -1,0 +1,16 @@
+[package]
+name = "qwen3-asr-mlx"
+version = "1.0.0"
+edition = "2021"
+description = "Qwen3-ASR speech recognition on Apple Silicon with MLX"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+mlx-rs = { git = "https://github.com/OminiX-ai/OminiX-MLX", rev = "3c22ec5c4f1d2d48521c6ebaf9f20794e4d062ce" }
+mlx-rs-core = { git = "https://github.com/OminiX-ai/OminiX-MLX", rev = "3c22ec5c4f1d2d48521c6ebaf9f20794e4d062ce" }
+rustfft = "6.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }

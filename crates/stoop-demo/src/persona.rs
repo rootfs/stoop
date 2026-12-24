@@ -23,20 +23,9 @@ use crate::mic::VoiceQueue;
 use crate::reviewer::{Decision, EndReason, Heard, Reviewer, Verdict};
 use crate::tap::Speaker;
 
-pub const TTS_MODEL: &str = "Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit";
-pub const EARS_MODEL: &str = "Qwen3-ASR-1.7B-8bit";
-
 /// The persona's voice: Qwen3-TTS "aiden" (the assistant speaks as "ryan").
 pub fn persona_voice() -> Voice {
-    Voice { model: TTS_MODEL.into(), voice: Some("aiden".into()), language: "en".into(), expressive_tags: false }
-}
-
-/// The persona's ears and its voice, on a local OpenAI-compatible server.
-pub fn voices(endpoint: &stoop_models::Endpoint) -> (stoop_models::OpenAiStt, Arc<dyn TextToSpeech>) {
-    (
-        stoop_models::OpenAiStt::new(endpoint.clone(), EARS_MODEL, None),
-        Arc::new(stoop_models::OpenAiTts::new(endpoint.clone())),
-    )
+    Voice { model: String::new(), voice: Some("aiden".into()), language: "en".into(), expressive_tags: false, style: String::new(), tone: String::new() }
 }
 
 #[derive(Debug, Clone)]

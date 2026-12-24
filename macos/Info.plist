@@ -4,6 +4,8 @@
 <dict>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Stoop listens so you can talk to it. Audio stays on this Mac.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Stoop uses the dictation of macOS while its own is not there yet. Audio stays on this Mac.</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Stoop works in the apps you ask it to use.</string>
 	<key>LSApplicationCategoryType</key>

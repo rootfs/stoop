@@ -9,8 +9,8 @@ use anyhow::Context;
 use async_trait::async_trait;
 use stoop_platform::{
     AccessibilityTree, AppAction, AppActions, AppInfo, AppWindow, Apps, Capabilities, CaptureTarget, Dialog, Display, DuplexAudio, ElementAction,
-    ElementId, ElementTree, FocusContext, Frame, InputSynth, InstalledApp, Keyboard, KillSwitchTap, Permissions, Platform, PlatformError, Point,
-    Result, ScreenCapture, TreeScope, UserPresence,
+    ElementId, ElementTree, FocusContext, Frame, InputSynth, InstalledApp, Keyboard, KillSwitchTap, LeaveOut, Permissions, Platform, PlatformError,
+    Point, Rect, Result, ScreenCapture, TreeScope, Under, UserPresence,
 };
 
 /// The apps a session may use: running processes, and apps by id (bundle
@@ -134,6 +134,19 @@ impl ScreenCapture for ScopedScreen {
         own.retain(|p| pids.contains(p));
         self.inner.capture_apps(target, max_side, &own).await
     }
+    async fn capture_except(&self, target: CaptureTarget, max_side: u32, leave_out: LeaveOut) -> Result<Frame> {
+        if !self.apps.scope.allows(&self.apps.frontmost()?) {
+            return Err(self.apps.outside());
+        }
+        let scope = self.apps.scope.clone();
+        self.inner.capture_except(target, max_side, Arc::new(move |w| !scope.allows(&w.app) || leave_out(w))).await
+    }
+    async fn read_text(&self, frame: &Frame) -> Result<Vec<(String, Rect)>> {
+        self.inner.read_text(frame).await
+    }
+    fn prepare_reading(&self) {
+        self.inner.prepare_reading();
+    }
 }
 
 /// The front window's elements and focus, if it is one of the session's.
@@ -164,6 +177,12 @@ impl AccessibilityTree for ScopedTree {
     }
     async fn keyboard(&self, element: Option<ElementId>) -> Result<Option<Keyboard>> {
         self.inner.keyboard(element).await
+    }
+    async fn under(&self, at: Point) -> Result<Option<Under>> {
+        match self.inner.under(at).await? {
+            Some(u) if !self.apps.scope.allows(&u.app) => Err(self.apps.outside()),
+            u => Ok(u),
+        }
     }
     async fn focus_context(&self) -> Result<FocusContext> {
         let c = self.inner.focus_context().await?;
@@ -198,6 +217,11 @@ impl Apps for ScopedApps {
     }
     fn app_at(&self, p: Point) -> Result<Option<AppInfo>> {
         self.inner.app_at(p)
+    }
+    fn overlays(&self) -> Result<Vec<AppWindow>> {
+        let mut all = self.inner.overlays()?;
+        all.retain(|w| self.scope.allows(&w.app));
+        Ok(all)
     }
     fn windows(&self) -> Result<Vec<AppWindow>> {
         Ok(self.inner.windows()?.into_iter().filter(|w| self.scope.allows(&w.app)).collect())
