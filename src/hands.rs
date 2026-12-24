@@ -29,11 +29,12 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use stoop_app::speech::Speech;
-use stoop_core::agent::{Agent, Hands, Observation, Outcome, Went};
+use stoop_core::agent::{UNTRUSTED_NOTE, says_and_shows, Agent, Hands, Observation, Outcome, Went};
 use stoop_core::model::ToolCall;
 use stoop_platform::Platform;
 
 use crate::boundary::Boundary;
+use crate::told::Told;
 use crate::doing::{Watch, describe};
 use crate::brain;
 
@@ -150,6 +151,7 @@ struct Inner {
     tools: Vec<Tool>,
     watch: Arc<Watch>,
     trouble: Mutex<Trouble>,
+    told: Mutex<Told>,
 }
 
 #[derive(Clone)]
@@ -227,7 +229,13 @@ impl Server {
         hands.keep_private(Arc::new(move |a| line.is_private_app(a)));
         let none = json!({ "type": "object", "properties": {} });
         let mut tools = vec![
-            tool(LOOK, "See what is on the screen: the app in front, its windows, and its controls and text with ids to act on.", none.clone(), true),
+            tool(
+                LOOK,
+                "See what is on the screen: the app in front, its windows, and its controls and text with ids to act on. Not needed \
+after an action, whose answer has the screen, or what is different on it.",
+                none.clone(),
+                true,
+            ),
             tool(
                 PICTURE,
                 "A picture of the app in front, for what words do not tell: layout, images, charts. look is quicker. With screen: \
@@ -284,7 +292,7 @@ tools with its arguments. They run in order and stop at the first that does not 
             speaking: watch::channel(false).1,
             added: watch::Sender::default(),
         });
-        Self(Arc::new(Inner { hands: tokio::sync::Mutex::new(hands), boundary, job, tools, watch, trouble: Mutex::default(), speech }))
+        Self(Arc::new(Inner { hands: tokio::sync::Mutex::new(hands), boundary, job, tools, watch, trouble: Mutex::default(), told: Mutex::default(), speech }))
     }
 
     /// The user asks for something, and approves through `platform` where they
@@ -410,6 +418,16 @@ tools with its arguments. They run in order and stop at the first that does not 
         }
     }
 
+    /// What the brain was told of the screen may not have reached it, or it
+    /// begins anew.
+    pub fn forget_screen(&self) {
+        self.0.told.lock().unwrap_or_else(PoisonError::into_inner).forget();
+    }
+
+    fn tell(&self, outline: &str) -> String {
+        self.0.told.lock().unwrap_or_else(PoisonError::into_inner).tell(outline)
+    }
+
     async fn screen(&self, hands: &mut Hands, cancel: &CancellationToken) -> String {
         let (outline, private) = match hands.look_again(cancel).await {
             Ok(obs) => (obs.outline(), self.0.boundary.is_private(obs).then(|| withheld(obs))),
@@ -417,7 +435,10 @@ tools with its arguments. They run in order and stop at the first that does not 
         };
         match private {
             Some(w) => w,
-            None => self.leaving(&outline).await,
+            None => match self.0.boundary.conceal(&outline).await {
+                Ok(o) => self.tell(&o),
+                Err(_) => self.leaving(&outline).await,
+            },
         }
     }
 
@@ -472,6 +493,9 @@ tools with its arguments. They run in order and stop at the first that does not 
         };
         match name {
             LOOK => {
+                // Whoever asks may no longer have what it was told: the CLI
+                // drops old answers of tools.
+                self.forget_screen();
                 let seen = self.screen(&mut hands, &cancel).await;
                 self.expect_names(&hands);
                 return vec![ContentBlock::text(seen)];
@@ -506,10 +530,16 @@ tools with its arguments. They run in order and stop at the first that does not 
         let look = self.0.trouble.lock().unwrap_or_else(PoisonError::into_inner).note(acted.went, &what, &acted.text);
         let private = hands.observation().filter(|o| self.0.boundary.is_private(o)).map(withheld);
         let text = match private {
-            Some(w) => format!("{} {w}", acted.text.split("\n\nThe screen now:").next().unwrap_or_default().split(" It shows, with new ids:").next().unwrap_or_default()),
-            None => acted.text,
+            Some(w) => self.leaving(&format!("{} {w}", says_and_shows(&acted.text).0)).await,
+            None => {
+                let text = self.leaving(&acted.text).await;
+                match says_and_shows(&text) {
+                    (says, Some(outline)) => format!("{says}\n\n{}{UNTRUSTED_NOTE}", self.tell(outline)),
+                    (_, None) => text,
+                }
+            }
         };
-        let mut answer = vec![ContentBlock::text(self.leaving(&text).await)];
+        let mut answer = vec![ContentBlock::text(text)];
         if look && !cancel.is_cancelled() {
             tracing::info!(tool = name, went = ?acted.went, "looking into it");
             answer.extend(self.evidence(name, &mut hands, &cancel).await);

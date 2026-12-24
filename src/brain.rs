@@ -1,7 +1,7 @@
 //! GitHub Copilot CLI as the brain, over the Agent Client Protocol.
 //!
 //! One long-lived `copilot --acp` process holds the conversation: its models,
-//! its history and compaction, its MCP servers. What is written here is only
+//! its history, its MCP servers. What is written here is only
 //! what a spoken conversation needs on top:
 //!
 //! - Words reach the voice as they are written, and nothing else does: the
@@ -12,6 +12,7 @@
 //! - A message to a running turn joins it only when the reply being written
 //!   ends, so it suits work in progress, not speech.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -19,10 +20,10 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, ContentBlock, HttpHeader, Implementation, InitializeRequest, LoadSessionRequest,
+    CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock, HttpHeader, Implementation, InitializeRequest, LoadSessionRequest,
     McpServer, McpServerHttp, NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
-    SessionUpdate, StopReason, TextContent, ToolCallUpdateFields, ToolKind,
+    SessionUpdate, StopReason, TextContent, ToolCallContent, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, UntypedMessage};
 use anyhow::{Context, Result, anyhow, bail};
@@ -64,6 +65,8 @@ pub enum Event {
     /// A tool call began: its name, as far as it is told, and what it is
     /// given. What was written before it has been said.
     Acting(String, serde_json::Value),
+    /// What a tool gave.
+    Got(String),
 }
 
 /// A call of a tool that is not this Mac's own.
@@ -78,18 +81,60 @@ pub struct Foreign {
 /// Asked before a tool that is not this Mac's own runs.
 pub type Approve = Arc<dyn Fn(Foreign) -> BoxFuture<'static, bool> + Send + Sync>;
 
-/// Who hears what the model says now: the latest prompt.
-type Listener = Arc<Mutex<Option<mpsc::UnboundedSender<Event>>>>;
+/// Of each conversation, who hears what the model says now, which is the
+/// latest prompt, and its size.
+#[derive(Default)]
+struct Heard {
+    listeners: HashMap<SessionId, mpsc::UnboundedSender<Event>>,
+    tokens: HashMap<SessionId, u64>,
+    /// Bytes of a conversation that is carried on, which the CLI goes through
+    /// when it opens it.
+    replayed: HashMap<SessionId, usize>,
+}
+
+/// About so many bytes of what the CLI goes through are a token.
+const BYTES: usize = 6;
+
+/// The bytes of an update that the model reads again.
+fn bytes(u: &SessionUpdate) -> usize {
+    match u {
+        SessionUpdate::UserMessageChunk(c) | SessionUpdate::AgentMessageChunk(c) => match &c.content {
+            ContentBlock::Text(t) => t.text.len(),
+            _ => 0,
+        },
+        SessionUpdate::ToolCall(c) => c.raw_input.as_ref().map_or(0, |v| v.to_string().len()) + given(c.content.clone()).len(),
+        SessionUpdate::ToolCallUpdate(c) => given(c.fields.content.clone().unwrap_or_default()).len(),
+        _ => 0,
+    }
+}
+
+/// The text a tool gave.
+fn given(all: Vec<ToolCallContent>) -> String {
+    let text = |c: ToolCallContent| match c {
+        ToolCallContent::Content(c) => match c.content {
+            ContentBlock::Text(t) => Some(t.text),
+            _ => None,
+        },
+        _ => None,
+    };
+    all.into_iter().filter_map(text).collect::<Vec<_>>().join("\n")
+}
+type Listeners = Arc<Mutex<Heard>>;
 
 /// Ends a turn's listening, unless a later turn is already listening.
-fn stop_listening(listener: &Listener, mine: &mpsc::UnboundedSender<Event>) {
-    listener.lock().unwrap_or_else(PoisonError::into_inner).take_if(|now| now.same_channel(mine));
+fn stop_listening(listeners: &Listeners, session: &SessionId, mine: &mpsc::UnboundedSender<Event>) {
+    let all = &mut listeners.lock().unwrap_or_else(PoisonError::into_inner).listeners;
+    if all.get(session).is_some_and(|now| now.same_channel(mine)) {
+        all.remove(session);
+    }
 }
 
 pub struct Copilot {
     cx: ConnectionTo<Agent>,
-    session: SessionId,
-    listener: Listener,
+    setup: Setup,
+    /// The conversation that goes on.
+    session: Mutex<SessionId>,
+    heard: Listeners,
     _stop: DropGuard,
 }
 
@@ -123,6 +168,10 @@ fn event(update: SessionUpdate) -> Option<Event> {
             None
         }
         SessionUpdate::ToolCall(c) => Some(Event::Acting(c.title, c.raw_input.unwrap_or_default())),
+        SessionUpdate::ToolCallUpdate(c) => {
+            let all = given(c.fields.content.unwrap_or_default());
+            (!all.is_empty()).then_some(Event::Got(all))
+        }
         _ => None,
     }
 }
@@ -138,17 +187,24 @@ fn foreign(call: &ToolCallUpdateFields) -> Option<Foreign> {
 impl Copilot {
     pub async fn start(setup: &Setup, approve: Approve) -> Result<Self> {
         let agent = AcpAgent::new(process(setup));
-        let listener: Listener = Arc::default();
+        let heard = Listeners::default();
         let stop = CancellationToken::new();
         let (ready_tx, ready_rx) = oneshot::channel();
-        let heard = listener.clone();
+        let hearing = heard.clone();
         let client = agent_client_protocol::Client
             .v1()
             .name("stoop")
             .on_receive_notification(
                 async move |n: SessionNotification, _cx| {
+                    let mut heard = hearing.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let SessionUpdate::UsageUpdate(u) = &n.update {
+                        heard.tokens.insert(n.session_id.clone(), u.used);
+                    }
+                    if !heard.listeners.contains_key(&n.session_id) {
+                        *heard.replayed.entry(n.session_id.clone()).or_default() += bytes(&n.update);
+                    }
                     if let Some(e) = event(n.update)
-                        && let Some(tx) = heard.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+                        && let Some(tx) = heard.listeners.get(&n.session_id)
                     {
                         let _ = tx.send(e);
                     }
@@ -178,11 +234,11 @@ impl Copilot {
                 },
                 agent_client_protocol::on_receive_request!(),
             );
-        let (setup, stopped) = (setup.clone(), stop.clone());
+        let (first, stopped) = (setup.clone(), stop.clone());
         tokio::spawn(async move {
             let r = client
                 .connect_with(agent, |cx: ConnectionTo<Agent>| async move {
-                    let session = open(&cx, &setup).await;
+                    let session = open(&cx, &first).await;
                     let failed = session.is_err();
                     let _ = ready_tx.send(session.map(|s| (cx.clone(), s)));
                     if !failed {
@@ -199,26 +255,66 @@ impl Copilot {
             .await
             .context("Copilot CLI took too long to start")?
             .map_err(|_| anyhow!("Copilot CLI ended while starting; run `copilot` once to see why"))??;
-        Ok(Self { cx, session, listener, _stop: stop.drop_guard() })
+        Ok(Self { cx, setup: setup.clone(), session: Mutex::new(session), heard, _stop: stop.drop_guard() })
+    }
+
+    pub fn now(&self) -> SessionId {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The conversation's id, to carry it on another time.
     pub fn session(&self) -> String {
-        self.session.to_string()
+        self.now().to_string()
+    }
+
+    /// The tokens the model reads again at every step, as last told, or about
+    /// so many.
+    pub fn size(&self) -> u64 {
+        let (now, heard) = (self.now(), self.heard.lock().unwrap_or_else(PoisonError::into_inner));
+        let replayed = || heard.replayed.get(&now).map_or(0, |b| (b / BYTES) as u64);
+        heard.tokens.get(&now).copied().unwrap_or_else(replayed)
+    }
+
+    /// Begins another conversation beside the one that goes on.
+    pub async fn another(&self) -> Result<SessionId> {
+        begin(&self.cx, &self.setup).await
+    }
+
+    /// Goes on in `session` from now on, and gives the one before.
+    pub fn swap(&self, session: SessionId) -> SessionId {
+        std::mem::replace(&mut *self.session.lock().unwrap_or_else(PoisonError::into_inner), session)
+    }
+
+    /// Lets go of a conversation. It can still be carried on another time.
+    pub fn close(&self, session: SessionId) {
+        let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        heard.listeners.remove(&session);
+        heard.tokens.remove(&session);
+        heard.replayed.remove(&session);
+        let sent = self.cx.send_request(CloseSessionRequest::new(session));
+        tokio::spawn(async move {
+            if let Err(e) = sent.block_task().await {
+                tracing::debug!(error = %e, "could not close a conversation");
+            }
+        });
     }
 
     /// Says `text` to the model. Events arrive on the receiver until the
     /// turn ends, which the handle tells.
     pub fn prompt(&self, text: String) -> (mpsc::UnboundedReceiver<Event>, tokio::task::JoinHandle<Result<StopReason>>) {
+        self.prompt_in(self.now(), text)
+    }
+
+    pub fn prompt_in(&self, session: SessionId, text: String) -> (mpsc::UnboundedReceiver<Event>, tokio::task::JoinHandle<Result<StopReason>>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx.clone());
-        let req = PromptRequest::new(self.session.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner).listeners.insert(session.clone(), tx.clone());
+        let req = PromptRequest::new(session.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
         let sent = self.cx.send_request(req);
-        let listener = self.listener.clone();
+        let heard = self.heard.clone();
         let turn = tokio::spawn(async move {
             let r = sent.block_task().await;
             // Closes the receiver, once what came before is taken.
-            stop_listening(&listener, &tx);
+            stop_listening(&heard, &session, &tx);
             Ok(r.map_err(|e| anyhow!("{e}"))?.stop_reason)
         });
         (rx, turn)
@@ -227,7 +323,7 @@ impl Copilot {
     /// Adds the user's words to the running turn, for the model's next step.
     /// False if there is no turn to add them to.
     pub async fn add(&self, words: &str) -> bool {
-        let params = json!({ "sessionId": self.session, "prompt": [{ "type": "text", "text": words }] });
+        let params = json!({ "sessionId": self.now(), "prompt": [{ "type": "text", "text": words }] });
         let Ok(m) = UntypedMessage::new("_session/steering", params) else { return false };
         match self.cx.send_request(m).block_task().await {
             Ok(r) => r["outcome"] == "injected",
@@ -240,7 +336,11 @@ impl Copilot {
 
     /// Stops the running turn. The turn's handle resolves soon after.
     pub fn cancel(&self) {
-        if let Err(e) = self.cx.send_notification(CancelNotification::new(self.session.clone())) {
+        self.cancel_in(self.now());
+    }
+
+    pub fn cancel_in(&self, session: SessionId) {
+        if let Err(e) = self.cx.send_notification(CancelNotification::new(session)) {
             tracing::warn!(error = %e, "could not cancel");
         }
     }
@@ -253,23 +353,29 @@ async fn open(cx: &ConnectionTo<Agent>, s: &Setup) -> Result<SessionId> {
         .client_info(Implementation::new("stoop", env!("CARGO_PKG_VERSION")))
         .client_capabilities(caps);
     cx.send_request(init).block_task().await.map_err(|e| anyhow!("Copilot CLI: {e}"))?;
+    let Some(id) = &s.resume else { return begin(cx, s).await };
+    let id = SessionId::new(id.as_str());
+    cx.send_request(LoadSessionRequest::new(id.clone(), &s.folder).mcp_servers(servers(s)))
+        .block_task()
+        .await
+        .map_err(|e| anyhow!("that conversation could not be carried on: {e}"))?;
+    set_effort(cx, s, id).await
+}
+
+fn servers(s: &Setup) -> Vec<McpServer> {
     let hands = McpServerHttp::new(&s.hands.name, &s.hands.url)
         .headers(vec![HttpHeader::new("Authorization", format!("Bearer {}", s.hands.token))]);
-    let servers = vec![McpServer::Http(hands)];
-    let session = match &s.resume {
-        Some(id) => {
-            let id = SessionId::new(id.as_str());
-            cx.send_request(LoadSessionRequest::new(id.clone(), &s.folder).mcp_servers(servers))
-                .block_task()
-                .await
-                .map_err(|e| anyhow!("that conversation could not be carried on: {e}"))?;
-            id
-        }
-        None => {
-            let r = cx.send_request(NewSessionRequest::new(&s.folder).mcp_servers(servers)).block_task().await;
-            r.map_err(|e| anyhow!("Copilot could not start a conversation: {e}. Is it signed in (`copilot login`)?"))?.session_id
-        }
-    };
+    vec![McpServer::Http(hands)]
+}
+
+/// Begins a new conversation.
+async fn begin(cx: &ConnectionTo<Agent>, s: &Setup) -> Result<SessionId> {
+    let r = cx.send_request(NewSessionRequest::new(&s.folder).mcp_servers(servers(s))).block_task().await;
+    let id = r.map_err(|e| anyhow!("Copilot could not start a conversation: {e}. Is it signed in (`copilot login`)?"))?.session_id;
+    set_effort(cx, s, id).await
+}
+
+async fn set_effort(cx: &ConnectionTo<Agent>, s: &Setup, session: SessionId) -> Result<SessionId> {
     if let Some(effort) = &s.effort {
         let params = json!({ "sessionId": session, "configId": "reasoning_effort", "value": effort });
         let m = UntypedMessage::new("session/set_config_option", params).map_err(|e| anyhow!("{e}"))?;
@@ -321,12 +427,14 @@ mod tests {
     fn a_turn_that_ends_late_does_not_silence_the_next() {
         let (old, _a) = mpsc::unbounded_channel();
         let (new, mut b) = mpsc::unbounded_channel();
-        let listener: Listener = Arc::new(Mutex::new(Some(new.clone())));
-        stop_listening(&listener, &old);
+        let (here, there) = (SessionId::new("here"), SessionId::new("there"));
+        let heard = Listeners::default();
+        heard.lock().expect("lock").listeners.extend([(here.clone(), new.clone()), (there.clone(), old.clone())]);
+        stop_listening(&heard, &here, &old);
         let words = Event::Words("still heard".into());
-        listener.lock().expect("lock").as_ref().expect("the new turn listens").send(words.clone()).expect("sent");
+        heard.lock().expect("lock").listeners[&here].send(words.clone()).expect("sent");
         assert_eq!(b.try_recv().ok(), Some(words));
-        stop_listening(&listener, &new);
-        assert!(listener.lock().expect("lock").is_none());
+        stop_listening(&heard, &here, &new);
+        assert!(heard.lock().expect("lock").listeners.keys().eq([&there]), "the other conversation is still heard");
     }
 }

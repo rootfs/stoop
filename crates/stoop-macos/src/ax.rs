@@ -35,6 +35,7 @@ const SNAPSHOT_TIME_BUDGET: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_ELEMENTS: usize = 300;
 const MAX_ELEMENTS_CAP: usize = 2_000;
 const MAX_DEPTH: usize = 32;
+const IDS_MAX: usize = 20_000;
 const LABEL_MAX: usize = 200;
 /// How long an app may take to show a text change it accepted.
 const REPLACE_POLLS: usize = 20;
@@ -159,6 +160,9 @@ struct Worker {
     next_id: u32,
     /// Elements of the latest snapshot, with the pid of their app.
     elements: HashMap<u32, CFRetained<AXUIElement>>,
+    /// The ids given to elements so far. One keeps its id for as long as it
+    /// is there, so that a screen can be told by what is new on it.
+    ids: HashMap<CFRetained<AXUIElement>, u32>,
     pid: i32,
     /// Chromium apps asked to put their web content in the tree.
     web_trees: crate::webtree::WebTrees,
@@ -201,9 +205,22 @@ impl Worker {
         self.next_id
     }
 
+    fn id_of(&mut self, el: &CFRetained<AXUIElement>) -> u32 {
+        // In a tree that names an element twice, each place has its own.
+        if let Some(id) = self.ids.get(el).copied().filter(|id| !self.elements.contains_key(id)) {
+            return id;
+        }
+        let id = self.alloc_id();
+        self.ids.insert(el.clone(), id);
+        id
+    }
+
     fn snapshot(&mut self, scope: &TreeScope) -> Result<ElementTree> {
         ensure_trusted()?;
         self.elements.clear();
+        if self.ids.len() > IDS_MAX {
+            self.ids.clear();
+        }
         let (app, window_bounds) = crate::apps::frontmost()?;
         self.pid = app.pid;
         let app_el = ffi::ax_application(app.pid);
@@ -348,7 +365,7 @@ impl Worker {
             if !is_reportable(neutral, !label.is_empty(), !actions.is_empty()) {
                 continue;
             }
-            let id = self.alloc_id();
+            let id = self.id_of(&el);
             elements.push(Element {
                 id: ElementId(id),
                 role: neutral.to_string(),
