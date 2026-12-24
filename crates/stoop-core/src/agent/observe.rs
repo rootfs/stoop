@@ -37,6 +37,11 @@ pub struct Observation {
     pub untold: Vec<u64>,
     /// Messages that wait for an answer, in any app.
     pub dialogs: Vec<Dialog>,
+    /// Panels over the windows, of the system or of apps in the background.
+    /// The outline says nothing of what is in them.
+    pub over: Vec<AppWindow>,
+    /// Processes with such a panel whose controls are not named.
+    pub unnamed: Vec<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -89,6 +94,8 @@ fn clip_passage(role: &str, s: &str, room: &mut usize) -> String {
 #[derive(Debug, Clone)]
 pub struct SeenScreen {
     place: String,
+    /// The panels over the windows, by their numbers.
+    over: Vec<u64>,
     lines: Vec<String>,
     /// What the controls were set to, each with its name.
     values: Vec<String>,
@@ -99,11 +106,16 @@ pub struct SeenScreen {
 impl SeenScreen {
     /// Whether two screens say the same, whatever their pictures show.
     pub fn reads_like(&self, other: &Self) -> bool {
-        self.place == other.place && self.lines == other.lines && self.values == other.values
+        self.place == other.place && self.lines == other.lines && self.values == other.values && self.over == other.over
     }
 
     pub fn looks_like(&self, other: &Self) -> bool {
         self.reads_like(other) && self.picture == other.picture
+    }
+
+    /// Whether something is over the windows here that was not in `before`.
+    pub fn came_over(&self, before: &Self) -> bool {
+        self.over.iter().any(|id| !before.over.contains(id))
     }
 
     /// What an action did, by the screens before (`self`) and after it. None
@@ -310,7 +322,9 @@ impl Observation {
         let values = self.tree.iter().flat_map(|t| &t.elements).filter(|e| !e.secure && !is_prose(&e.role)).filter_map(|e| Some(format!("{}: {}", e.label, e.value.as_ref()?))).collect();
         let mut picture = DefaultHasher::new();
         self.frame.as_ref().map(|f| &f.encoded).hash(&mut picture);
-        SeenScreen { place: place.into_iter().flatten().collect::<Vec<_>>().join(", "), lines, values, picture: picture.finish() }
+        let mut over: Vec<u64> = self.over.iter().map(|w| w.id).collect();
+        over.sort_unstable();
+        SeenScreen { place: place.into_iter().flatten().collect::<Vec<_>>().join(", "), over, lines, values, picture: picture.finish() }
     }
 
     /// The compact outline sent to the model. Frames are in screenshot pixels.
@@ -342,6 +356,11 @@ impl Observation {
                 let _ = write!(s, " [{}]", clip(b));
             }
             s.push('\n');
+        }
+        let mut over: Vec<&str> = self.over.iter().map(|w| w.app.name.as_str()).collect();
+        over.dedup();
+        if !over.is_empty() {
+            let _ = writeln!(s, "Over the windows, and not among the elements below: a panel of {}", over.join(", of "));
         }
         if let Some(w) = self.tree.as_ref().and_then(|t| t.window_title.as_ref()).or(self.focus.window_title.as_ref()) {
             let _ = writeln!(s, "Window: {}", clip(w));
@@ -443,6 +462,8 @@ mod tests {
             windows: Vec::new(),
             untold: Vec::new(),
             dialogs: Vec::new(),
+            over: vec![],
+            unnamed: vec![],
         }
     }
 
@@ -538,7 +559,7 @@ mod tests {
 
     #[test]
     fn a_screen_leaves_behind_only_what_is_not_known_from_earlier_ones() {
-        let mail = SeenScreen { place: "Mail".into(), lines: vec!["Inbox".into(), "Dinner is at 7".into(), "Dinner is at 7".into()], values: vec![], picture: 0 };
+        let mail = SeenScreen { place: "Mail".into(), over: vec![], lines: vec!["Inbox".into(), "Dinner is at 7".into(), "Dinner is at 7".into()], values: vec![], picture: 0 };
         let left = mail.left_behind(&HashSet::from(["Inbox"])).unwrap_or_default();
         assert!(left.contains("Mail") && left.ends_with(":]\nDinner is at 7"), "{left}");
         assert_eq!(mail.left_behind(&HashSet::from(["Inbox", "Dinner is at 7"])), None);

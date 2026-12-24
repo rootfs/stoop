@@ -18,8 +18,8 @@ use futures::channel::oneshot;
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
 use stoop_platform::{
-    AccessibilityTree, Dialog, Element, ElementAction, ElementId, ElementTree, FocusContext, Keyboard, Permission,
-    PlatformError, Rect, Result, TreeScope, takes_text,
+    AccessibilityTree, AppInfo, Dialog, Element, ElementAction, ElementId, ElementTree, FocusContext, Keyboard, Permission,
+    PlatformError, Point, Rect, Result, TreeScope, Under, takes_text,
 };
 
 use crate::ffi;
@@ -48,6 +48,7 @@ const DIALOG_MAX: usize = 600;
 const DIALOG_APP_TIMEOUT: f32 = 0.25;
 const DIALOGS_TIME_BUDGET: Duration = Duration::from_millis(1200);
 const PARENT_WALK_MAX: usize = 64;
+const CONTROL_WALK_MAX: usize = 4;
 
 /// Attributes fetched in one round trip per element. `AXValue` is fetched
 /// separately so it is never requested for secure fields.
@@ -72,6 +73,7 @@ enum Job {
     Dialogs(oneshot::Sender<Result<Vec<Dialog>>>),
     Answer(Dialog, String, oneshot::Sender<Result<()>>),
     Keyboard(Option<ElementId>, oneshot::Sender<Result<Option<Keyboard>>>),
+    Under(Point, oneshot::Sender<Result<Option<Under>>>),
 }
 
 #[derive(Debug, Default)]
@@ -146,6 +148,10 @@ impl AccessibilityTree for MacAccessibility {
     async fn keyboard(&self, element: Option<ElementId>) -> Result<Option<Keyboard>> {
         self.submit(|tx| Job::Keyboard(element, tx)).await
     }
+
+    async fn under(&self, at: Point) -> Result<Option<Under>> {
+        self.submit(|tx| Job::Under(at, tx)).await
+    }
 }
 
 #[derive(Default)]
@@ -182,6 +188,9 @@ impl Worker {
                 }
                 Job::Keyboard(id, tx) => {
                     let _ = tx.send(self.keyboard(id));
+                }
+                Job::Under(at, tx) => {
+                    let _ = tx.send(under(at));
                 }
             }
         }
@@ -454,6 +463,44 @@ impl Worker {
         });
         Ok(Some(Keyboard { here, holder: ffi::ax_hash(&holder), takes_text: takes_text(role), what: format!("{role} \"{label}\""), covered }))
     }
+}
+
+/// What is drawn at a point, in whichever app. What stands there may be a
+/// part of a control, such as the picture on a button.
+fn under(at: Point) -> Result<Option<Under>> {
+    ensure_trusted()?;
+    let system = ffi::ax_system_wide();
+    ffi::ax_set_timeout(&system, MESSAGING_TIMEOUT);
+    let Some(el) = ffi::ax_element_at(&system, at.x, at.y) else { return Ok(None) };
+    let Some(pid) = ffi::ax_pid(&el) else { return Ok(None) };
+    if pid == std::process::id() as i32 {
+        return Err(PlatformError::Refused("Stoop's own window is there, which only the user works".into()));
+    }
+    let Some(app) = crate::apps::running_app(pid) else { return Ok(None) };
+    let mut part = Some(el.clone());
+    for _ in 0..CONTROL_WALK_MAX {
+        let Some(e) = part else { break };
+        let native = string_attr(&e, "AXRole").unwrap_or_default();
+        let subrole = string_attr(&e, "AXSubrole");
+        if matches!(native.as_str(), "" | "AXWindow" | "AXApplication") {
+            break;
+        }
+        if is_secure(&native, subrole.as_deref()) || ffi::ax_action_names(&e).iter().any(|a| a == "AXPress") {
+            return Ok(Some(named(&e, app, &native, subrole.as_deref())));
+        }
+        part = ffi::ax_attr(&e, "AXParent").ok().flatten().and_then(ffi::ax_element);
+    }
+    let native = string_attr(&el, "AXRole").unwrap_or_default();
+    Ok(Some(named(&el, app, &native, string_attr(&el, "AXSubrole").as_deref())))
+}
+
+fn named(el: &AXUIElement, app: AppInfo, native: &str, subrole: Option<&str>) -> Under {
+    let label = ["AXTitle", "AXDescription", "AXHelp", "AXPlaceholderValue"]
+        .iter()
+        .find_map(|a| string_attr(el, a).filter(|t| !t.trim().is_empty()))
+        .map(|t| clean_text(&t, LABEL_MAX))
+        .unwrap_or_default();
+    Under { app, role: neutral_role(native, subrole).to_owned(), label, secure: is_secure(native, subrole) }
 }
 
 /// The open dialogs of every app on the screen.

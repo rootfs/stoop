@@ -48,6 +48,10 @@ pub(crate) fn frontmost() -> Result<(AppInfo, Option<Rect>)> {
         .ok_or_else(|| PlatformError::Os("no frontmost application".into()))
 }
 
+pub(crate) fn running_app(pid: i32) -> Option<AppInfo> {
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid).map(|app| app_info(&app))
+}
+
 pub(crate) fn app_info(app: &NSRunningApplication) -> AppInfo {
     let pid = app.processIdentifier();
     let id = app
@@ -151,6 +155,19 @@ fn part_of(inner: Rect, outer: Rect) -> bool {
 }
 
 fn all_screen_windows() -> Vec<ScreenWindow> {
+    windows_at(|level| level == 0.0 || level == MODAL_LEVEL)
+}
+
+/// Whether what is at this level is over the windows. Below 0 are the desktop
+/// and its widgets; the Dock and the menu bar are always there.
+fn is_over(level: f64) -> bool {
+    const DOCK: f64 = 20.0;
+    const MENU_BAR: f64 = 24.0;
+    const MENU_BAR_ITEMS: f64 = 25.0;
+    level > 0.0 && ![MODAL_LEVEL, DOCK, MENU_BAR, MENU_BAR_ITEMS].contains(&level)
+}
+
+fn windows_at(wanted: impl Fn(f64) -> bool) -> Vec<ScreenWindow> {
     let opts = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(list) = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) else {
         return Vec::new();
@@ -166,10 +183,10 @@ fn all_screen_windows() -> Vec<ScreenWindow> {
         let layer = get(k_layer).and_then(|v| ffi::as_f64(&v));
         let pid = get(k_pid).and_then(|v| ffi::as_f64(&v)).map(|p| p as i32);
         let alpha = get(k_alpha).and_then(|v| ffi::as_f64(&v)).unwrap_or(1.0);
-        let (Some(layer @ (0.0 | MODAL_LEVEL)), Some(pid)) = (layer, pid) else {
+        let (Some(layer), Some(pid)) = (layer, pid) else {
             continue;
         };
-        if pid == own_pid || alpha <= 0.0 {
+        if !wanted(layer) || pid == own_pid || alpha <= 0.0 {
             continue;
         }
         let Some(bounds) = get(k_bounds).and_then(|v| bounds_rect(&v)) else {
@@ -183,6 +200,11 @@ fn all_screen_windows() -> Vec<ScreenWindow> {
         out.push(ScreenWindow { id, pid, bounds, title, modal: layer == MODAL_LEVEL });
     }
     out
+}
+
+fn of_app(w: ScreenWindow) -> Option<AppWindow> {
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid)?;
+    Some(AppWindow { id: w.id, app: app_info(&app), title: w.title, frame: w.bounds })
 }
 
 fn bounds_rect(v: &CFType) -> Option<Rect> {
@@ -272,13 +294,11 @@ impl Apps for MacApps {
     }
 
     fn windows(&self) -> Result<Vec<AppWindow>> {
-        Ok(on_screen_windows()
-            .into_iter()
-            .filter_map(|w| {
-                let app = NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid)?;
-                Some(AppWindow { id: w.id, app: app_info(&app), title: w.title, frame: w.bounds })
-            })
-            .collect())
+        Ok(on_screen_windows().into_iter().filter_map(of_app).collect())
+    }
+
+    fn overlays(&self) -> Result<Vec<AppWindow>> {
+        Ok(windows_at(is_over).into_iter().filter_map(of_app).collect())
     }
 
     fn activate(&self, pid: i32) -> Result<()> {

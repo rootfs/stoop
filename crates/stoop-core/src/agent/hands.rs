@@ -12,12 +12,12 @@ use std::sync::Arc;
 
 use futures::{FutureExt, StreamExt};
 use tokio_util::sync::CancellationToken;
-use stoop_platform::{AppInfo, Element, NoScreen, Platform, PlatformError, UserInputActivity};
+use stoop_platform::{AppInfo, AppWindow, CaptureTarget, Element, Frame, NoScreen, Platform, PlatformError, Rect, UserInputActivity};
 
 use super::names;
 use super::observe::SeenScreen;
 use super::tools::{self, ToolSet};
-use super::{Agent, Observation, Outcome, StepResult, TaskState, UNTRUSTED_NOTE, general_tools, is_screen_action, tool_apps};
+use super::{Agent, Observation, Outcome, StepResult, TaskState, UNTRUSTED_NOTE, general_tools, is_browser, is_screen_action, tool_apps};
 use crate::model::{ToolCall, ToolSpec};
 use crate::safety::{Origin, ProvenanceLedger, StepContext};
 
@@ -31,6 +31,15 @@ const PAGE_LOOKS: usize = 4;
 const NAME_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 const WORDS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const PAGE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+/// How often, and how long apart, it is checked whether an action that shows
+/// nothing brings up a panel.
+const PANEL_LOOKS: usize = 8;
+const PANEL_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+/// Longest side of a picture that is read here: all there is of most screens.
+const READ_SIDE: u32 = 3456;
+const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+/// Shows messages as they come, of whichever app.
+const NOTIFICATIONS: &str = "com.apple.notificationcenterui";
 
 /// How a call went, as far as can be told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,6 +62,24 @@ pub struct Acted {
     /// over.
     pub ended: Option<Outcome>,
     pub went: Went,
+    /// Something is over the windows now that was not before, and only a
+    /// picture shows what is in it.
+    pub came_over: bool,
+}
+
+impl Acted {
+    fn new(text: String, ended: Option<Outcome>, went: Went) -> Self {
+        Self { text, ended, went, came_over: false }
+    }
+}
+
+/// All there is on a display, but for what is private.
+#[derive(Debug)]
+pub struct WholeScreen {
+    /// As large as the screen, to be read here.
+    pub frame: Frame,
+    /// What is written in it, and where on the screen.
+    pub lines: Vec<(String, Rect)>,
 }
 
 pub struct Hands {
@@ -256,6 +283,8 @@ impl Hands {
         if let Some(p) = &self.private {
             obs.untold = obs.windows.iter().filter(|w| p(&w.app)).map(|w| w.id).collect();
             obs.dialogs.retain(|d| !p(&d.app));
+            obs.unnamed = obs.over.iter().filter(|w| p(&w.app)).map(|w| w.app.pid).collect();
+            obs.over.retain(|w| !p(&w.app));
         }
         for _ in 0..4096 {
             if !matches!(self.takeover.next().now_or_never(), Some(Some(_))) {
@@ -280,6 +309,45 @@ impl Hands {
         self.screened = self.agent.screen_injection(&[&text]).await;
         self.state.seen.push(obs.seen());
         Ok(self.obs.insert(obs))
+    }
+
+    /// A picture of everything on the display, whoever it belongs to, for when
+    /// the app in front does not explain what is going on. What the user keeps
+    /// private is not in it, nor what could be: messages that come in, and web
+    /// pages other than the one in front, whose addresses are not known. It
+    /// goes with the screen last looked at.
+    pub async fn whole_screen(&mut self) -> Result<WholeScreen, PlatformError> {
+        let obs = self.obs.as_ref().ok_or(PlatformError::Unsupported("looking"))?;
+        let screen = self.agent.platform.screen().ok_or(PlatformError::Unsupported("pictures"))?;
+        let front = obs.app().map(|a| a.pid);
+        let top = obs.windows.iter().find(|w| Some(w.app.pid) == front).map(|w| w.id);
+        let others: Vec<u64> = obs.windows.iter().map(|w| w.id).filter(|id| Some(*id) != top).collect();
+        let withheld = self.withheld.as_ref().is_some_and(|w| w(obs));
+        let private = self.private.clone();
+        let leave_out = move |w: &AppWindow| {
+            let in_front = Some(w.app.pid) == front;
+            w.app.id == NOTIFICATIONS
+                || private.as_ref().is_some_and(|p| p(&w.app))
+                || in_front && withheld
+                || is_browser(&w.app.id) && (!in_front || others.contains(&w.id))
+        };
+        let start = std::time::Instant::now();
+        let frame = screen.capture_except(CaptureTarget::FrontmostDisplay, READ_SIDE, Arc::new(leave_out)).await?;
+        let taken = start.elapsed().as_millis();
+        let lines = tokio::time::timeout(READ_WAIT, screen.read_text(&frame)).await.map_err(|_| PlatformError::Unsupported("reading pictures until macOS is ready for it"))??;
+        tracing::debug!(taken, read = start.elapsed().as_millis() - taken, lines = lines.len(), "all of the screen");
+        for (text, at) in &lines {
+            let at = at.center();
+            let panel = obs.over.iter().find(|w| w.frame.contains(at));
+            let from = match panel.or_else(|| obs.windows.iter().find(|w| w.frame.contains(at))) {
+                Some(w) if Some(w.app.pid) == front => obs.origin(),
+                Some(w) => Origin::App(w.app.id.clone()),
+                None => Origin::Unknown,
+            };
+            self.ledger.record(from, text);
+        }
+        self.tool_text.push(lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n"));
+        Ok(WholeScreen { frame, lines })
     }
 
     /// Looks once more. A page that still shows what it did when last looked
@@ -308,12 +376,36 @@ impl Hands {
         Ok(())
     }
 
+    /// While nothing has come of an action that shows, waits a moment for a
+    /// panel over the windows: what puts it up often has to start first.
+    async fn wait_for_panel(&mut self, was: &SeenScreen, cancel: &CancellationToken) -> Result<(), PlatformError> {
+        let Some(obs) = self.obs.as_ref().filter(|o| o.seen().looks_like(was)) else { return Ok(()) };
+        let apps = self.agent.platform.apps();
+        let front = obs.app().map(|a| a.pid);
+        let known: Vec<u64> = obs.over.iter().map(|w| w.id).collect();
+        let unnamed = obs.unnamed.clone();
+        let new = |w: &AppWindow| !known.contains(&w.id) && Some(w.app.pid) != front && !unnamed.contains(&w.app.pid);
+        for _ in 0..PANEL_LOOKS {
+            if cancel.is_cancelled() {
+                break;
+            }
+            tokio::time::sleep(PANEL_WAIT).await;
+            if apps.overlays().unwrap_or_default().iter().any(new) {
+                self.state.seen.pop();
+                self.look(cancel).await?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs calls one after the other, planned on the same screen, and stops
     /// at the first that does not go as planned. Saves the caller a round
     /// trip for each. The screen is told once, as it is at the end.
     pub async fn act_all(&mut self, calls: &[ToolCall], cancel: &CancellationToken) -> Acted {
         let mut text = String::new();
         let mut planned_on: Option<Vec<Element>> = None;
+        let mut came_over = false;
         for (i, call) in calls.iter().enumerate() {
             let last = i + 1 == calls.len();
             let mut call = call.clone();
@@ -322,7 +414,7 @@ impl Hands {
             if let Some(then) = &planned_on
                 && let Err(lost) = self.renew(&mut call, then)
             {
-                return self.cut_short(text, i, &format!("{lost} is not on the screen any more"), calls.len()).await;
+                return Acted { came_over, ..self.cut_short(text, i, &format!("{lost} is not on the screen any more"), calls.len()).await };
             }
             let ran = self.trajectory.len();
             let a = self.act_quietly(&call, cancel).await;
@@ -330,6 +422,7 @@ impl Hands {
                 planned_on = Some(a.1);
             }
             let a = a.0;
+            came_over |= a.came_over;
             let (says, screen) = match a.text.split_once("\n\nThe screen now:").or_else(|| a.text.split_once(" Nothing on the screen changed.")) {
                 Some((says, _)) => (says.to_owned(), true),
                 None => (a.text.clone(), false),
@@ -339,22 +432,22 @@ impl Hands {
             }
             text.push_str(&format!("{}. {}: {says}", i + 1, call.name));
             if a.ended.is_some() {
-                return Acted { text, ended: a.ended, went: a.went };
+                return Acted::new(text, a.ended, a.went);
             }
             if last {
                 if screen {
                     text.push_str(&a.text[says.len()..]);
                 }
-                return Acted { text, ended: None, went: a.went };
+                return Acted { text, came_over, ..a };
             }
             if self.trajectory.len() == ran {
-                return Acted { went: a.went, ..self.cut_short(text, i + 1, "that step was not run", calls.len()).await };
+                return Acted { went: a.went, came_over, ..self.cut_short(text, i + 1, "that step was not run", calls.len()).await };
             }
             if a.went == Went::Badly {
-                return Acted { went: a.went, ..self.cut_short(text, i + 1, "that step did not work", calls.len()).await };
+                return Acted { went: a.went, came_over, ..self.cut_short(text, i + 1, "that step did not work", calls.len()).await };
             }
         }
-        Acted { text, ended: None, went: Went::Well }
+        Acted::new(text, None, Went::Well)
     }
 
     /// Ends a run of steps early, with the screen as it is.
@@ -365,7 +458,7 @@ impl Hands {
         if let Some(obs) = &self.obs {
             text.push_str(&format!("\n\nThe screen now:\n{}{UNTRUSTED_NOTE}", obs.outline()));
         }
-        Acted { text: text.trim_start().to_owned(), ended: None, went: Went::NotRun }
+        Acted::new(text.trim_start().to_owned(), None, Went::NotRun)
     }
 
     /// Runs one call, and gives what was on the screen it was planned on.
@@ -455,12 +548,12 @@ impl Hands {
         loop {
             let seen = match self.look(cancel).await {
                 Ok(o) => o.outline(),
-                Err(e) => return Acted { text: format!("Not run: {e}"), ended: None, went: Went::NotRun },
+                Err(e) => return Acted::new(format!("Not run: {e}"), None, Went::NotRun),
             };
             let there = seen.to_lowercase().contains(&want);
             if there || since.elapsed() > WORDS_WAIT || cancel.is_cancelled() {
                 let (says, went) = if there { ("It is there.", Went::Well) } else { ("Failed: it did not come.", Went::Badly) };
-                return Acted { text: format!("{says}\n\nThe screen now:\n{seen}{UNTRUSTED_NOTE}"), ended: None, went };
+                return Acted::new(format!("{says}\n\nThe screen now:\n{seen}{UNTRUSTED_NOTE}"), None, went);
             }
             tokio::time::sleep(PAGE_WAIT).await;
         }
@@ -468,7 +561,7 @@ impl Hands {
 
     /// Runs one call.
     pub async fn act(&mut self, call: &ToolCall, cancel: &CancellationToken) -> Acted {
-        let going_on = |text: String| Acted { text, ended: None, went: Went::NotRun };
+        let going_on = |text: String| Acted::new(text, None, Went::NotRun);
         let mut call = call.clone();
         if is_screen_action(&call) && self.agent.platform.no_screen().is_none() {
             if call.name == "wait"
@@ -478,7 +571,7 @@ impl Hands {
             }
             if let Err(why) = self.settle_names(&mut call, cancel).await {
                 let screen = self.obs.as_ref().map(|o| format!("\n\nThe screen now:\n{}{UNTRUSTED_NOTE}", o.outline())).unwrap_or_default();
-                return Acted { text: format!("Failed: {why}.{screen}"), ended: None, went: Went::Badly };
+                return Acted::new(format!("Failed: {why}.{screen}"), None, Went::Badly);
             }
         }
         let call = &call;
@@ -562,10 +655,10 @@ impl Hands {
             if blind.is_none() && (self.works_on(&call.name).is_none() || !ran) {
                 self.obs = Some(obs);
             }
-            return Acted { text, ended, went };
+            return Acted::new(text, ended, went);
         }
         if ended.is_some() {
-            return Acted { text, ended, went };
+            return Acted::new(text, ended, went);
         }
         if ran {
             tokio::select! {
@@ -578,8 +671,12 @@ impl Hands {
         if ran && seen.is_ok() {
             seen = self.wait_for_page(&was, cancel).await;
         }
+        if ran && seen.is_ok() && matches!(call.name.as_str(), "press" | "click" | "double_click" | "right_click") {
+            seen = self.wait_for_panel(&was, cancel).await;
+        }
         let seen = seen.and_then(|()| self.obs.as_ref().ok_or(PlatformError::Unsupported("looking")));
         tracing::debug!(ms = looking.elapsed().as_millis(), "looked again");
+        let mut came_over = false;
         match seen {
             Ok(now) if now.seen().looks_like(&was) => {
                 if went == Went::Well {
@@ -589,11 +686,12 @@ impl Hands {
                 text.push_str(&format!(" Nothing on the screen changed. It shows, with new ids:\n{outline}{UNTRUSTED_NOTE}"));
             }
             Ok(now) => {
+                came_over = now.seen().came_over(&was);
                 let outline = now.outline();
                 text.push_str(&format!("\n\nThe screen now:\n{outline}{UNTRUSTED_NOTE}"));
             }
             Err(e) => text.push_str(&format!(" The screen after it could not be seen: {e}")),
         }
-        Acted { text, ended, went }
+        Acted { text, ended, went, came_over }
     }
 }

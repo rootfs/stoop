@@ -64,7 +64,8 @@ If macOS cannot check the app, allow it once under System Settings → Privacy &
 ## Private and safe
 
 - **Audio never leaves the Mac**, unless you set up a voice server elsewhere. Copilot gets text, and pictures of the app
-  being worked on when it needs them.
+  being worked on when it needs them. When something is not where it should be, it gets the whole screen, without private
+  apps, notifications and web pages behind the front one, and with the personal data found in it blacked out.
 - **Personal data is swapped for stand-ins** such as `[email-1]`, and put back only here. A model finds it and can miss some,
   so list apps and sites that must never be shown under `private`; mail, chat and password apps already are.
 - **Risky actions are checked.** Sending can be stopped by a word; paying needs your finger.

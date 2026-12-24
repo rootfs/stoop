@@ -98,6 +98,10 @@ here and the steps that led to it: is there a message, something in the way, the
 way to the same end, such as an app's own tools or another app. Do not make the same call again as if nothing had happened. If \
 only the user can settle it, tell them what you see and ask one clear question.";
 
+const THE_WHOLE: &str = "The whole screen as it is now, not only the app in front. Something in it that has no id is clicked by \
+its place in this picture: target {\"x\": …, \"y\": …}. Private apps, notifications and web pages behind the one in front are left \
+out.";
+
 /// What the running request needs of the hands.
 struct Job {
     cancel: CancellationToken,
@@ -213,6 +217,9 @@ If you need to know what is in it, ask the user."
 impl Server {
     /// `agent`'s model is not used.
     pub async fn new(agent: Agent, boundary: Arc<Boundary>, watch: Arc<Watch>, speech: Option<Speech>) -> Self {
+        if let Some(screen) = agent.platform.screen() {
+            screen.prepare_reading();
+        }
         let mut hands = Hands::new(agent).await;
         let line = boundary.clone();
         hands.withhold(Arc::new(move |o| line.is_private(o)));
@@ -221,7 +228,14 @@ impl Server {
         let none = json!({ "type": "object", "properties": {} });
         let mut tools = vec![
             tool(LOOK, "See what is on the screen: the app in front, its windows, and its controls and text with ids to act on.", none.clone(), true),
-            tool(PICTURE, "A picture of the screen, for what words do not tell: layout, images, charts. look is quicker.", none.clone(), true),
+            tool(
+                PICTURE,
+                "A picture of the app in front, for what words do not tell: layout, images, charts. look is quicker. With screen: \
+all that is on the screen, also panels of macOS, other apps and the menu bar, which look does not tell you of. Take that when \
+something you expect is not there, or the user sees something you do not.",
+                json!({ "type": "object", "properties": { "screen": { "type": "boolean", "description": "All of the screen, not only the app in front." } } }),
+                true,
+            ),
         ];
         tools.push(tool(
             REST,
@@ -315,9 +329,37 @@ tools with its arguments. They run in order and stop at the first that does not 
         }
         let mut all = vec![ContentBlock::text(format!("{}{LOOK_INTO_IT}", self.leaving(&text).await))];
         if seen {
-            all.extend(self.picture(hands, cancel).await);
+            all.extend(self.whole_screen(hands, cancel).await);
         }
         all
+    }
+
+    /// All that is on the screen, for when the app in front does not explain
+    /// what is going on.
+    async fn whole_screen(&self, hands: &mut Hands, cancel: &CancellationToken) -> Vec<ContentBlock> {
+        let since = std::time::Instant::now();
+        if let Err(e) = hands.look(cancel).await {
+            return vec![ContentBlock::text(format!("The screen could not be seen: {e}"))];
+        }
+        let picture = async {
+            let all = hands.whole_screen().await.map_err(|e| e.to_string())?;
+            let obs = hands.observation().ok_or("it could not be seen")?;
+            let sent = self.0.boundary.whole(&all, obs).await?;
+            Ok::<_, String>((sent, obs.frame.as_ref().map(|f| (f.width, f.height))))
+        };
+        match picture.await {
+            Ok(((bytes, mime), size)) => {
+                tracing::info!(ms = since.elapsed().as_millis(), kb = bytes.len() / 1024, "a picture of the whole screen");
+                let (w, h) = size.unwrap_or_default();
+                vec![ContentBlock::text(format!("{THE_WHOLE} It is {w} by {h}.")), ContentBlock::image(BASE64.encode(bytes), mime)]
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no picture of the whole screen");
+                let mut some = vec![ContentBlock::text(format!("No picture of the whole screen now ({e}). This is the app in front only:"))];
+                some.extend(self.picture(hands, cancel).await);
+                some
+            }
+        }
     }
 
     /// What the user says next may be about what is on the screen.
@@ -434,7 +476,14 @@ tools with its arguments. They run in order and stop at the first that does not 
                 self.expect_names(&hands);
                 return vec![ContentBlock::text(seen)];
             }
-            PICTURE => return self.picture(&mut hands, &cancel).await,
+            PICTURE => {
+                let stuck = self.0.trouble.lock().unwrap_or_else(PoisonError::into_inner).unseen > 0;
+                return if stuck || args["screen"].as_bool() == Some(true) {
+                    self.whole_screen(&mut hands, &cancel).await
+                } else {
+                    self.picture(&mut hands, &cancel).await
+                };
+            }
             _ => {}
         }
         let args = reveal(&self.0.boundary, args);
@@ -464,6 +513,9 @@ tools with its arguments. They run in order and stop at the first that does not 
         if look && !cancel.is_cancelled() {
             tracing::info!(tool = name, went = ?acted.went, "looking into it");
             answer.extend(self.evidence(name, &mut hands, &cancel).await);
+        } else if acted.came_over && !cancel.is_cancelled() {
+            // Only a picture tells what is in it.
+            answer.extend(self.whole_screen(&mut hands, &cancel).await);
         }
         answer
     }

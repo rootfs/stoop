@@ -473,6 +473,23 @@ mod own {
         fetch(spec, &cache).await.map_err(|e| anyhow!(e.0))
     }
 
+    /// The names of languages by their codes, such as `zh-Hans-CN`, the first
+    /// last: that is the one used most.
+    fn languages(codes: &[String]) -> Vec<&'static str> {
+        const NAMES: [(&str, &str); 30] = [
+            ("en", "English"), ("zh", "Chinese"), ("yue", "Cantonese"), ("ja", "Japanese"), ("ko", "Korean"), ("de", "German"),
+            ("fr", "French"), ("es", "Spanish"), ("pt", "Portuguese"), ("it", "Italian"), ("ru", "Russian"), ("nl", "Dutch"),
+            ("ar", "Arabic"), ("id", "Indonesian"), ("th", "Thai"), ("vi", "Vietnamese"), ("tr", "Turkish"), ("hi", "Hindi"),
+            ("ms", "Malay"), ("sv", "Swedish"), ("da", "Danish"), ("fi", "Finnish"), ("pl", "Polish"), ("cs", "Czech"),
+            ("fil", "Filipino"), ("fa", "Persian"), ("el", "Greek"), ("ro", "Romanian"), ("hu", "Hungarian"), ("mk", "Macedonian"),
+        ];
+        let name = |code: &String| {
+            let short = code.split(['-', '_']).next()?;
+            NAMES.iter().find(|(c, _)| *c == short).map(|(_, n)| *n)
+        };
+        codes.iter().rev().filter_map(name).collect()
+    }
+
     /// The engine as Stoop uses it.
     pub struct Own(pub stoop_voice::Engine);
 
@@ -522,7 +539,9 @@ mod own {
         }
         let (hearing, speaking) = (hearing(), speaking());
         let (ears, mouth) = tokio::try_join!(folder(&hearing), folder(&speaking))?;
-        stoop_voice::Engine::load(ears, mouth).await.context("loading the speech models")
+        let engine = stoop_voice::Engine::load(ears, mouth).await.context("loading the speech models")?;
+        engine.expect_languages(languages(&stoop_apple::speech::languages()));
+        Ok(engine)
     }
 
     #[cfg(test)]

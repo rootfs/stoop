@@ -13,9 +13,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use stoop_core::agent::Observation;
+use stoop_core::agent::{Observation, WholeScreen};
 use stoop_core::safety::{PiiDetector, PiiKind, PiiSpan};
-use stoop_platform::{AppInfo, Frame};
+use stoop_platform::{AppInfo, Frame, Rect};
 
 /// How sure the detector has to be.
 const THRESHOLD: f32 = 0.6;
@@ -161,11 +161,51 @@ impl Boundary {
         if boxes.is_empty() {
             return Ok((frame.encoded.to_vec(), frame.mime));
         }
-        paint_over(frame, &boxes).map(|p| (p, "image/jpeg"))
+        paint_over(frame, &boxes, None).map(|p| (p, "image/jpeg"))
+    }
+
+    /// The same for all there is on the screen, whose text was read off the
+    /// picture. It is sent as large as the one of `obs`, so that places in
+    /// both are the same.
+    pub async fn whole(&self, all: &WholeScreen, obs: &Observation) -> Result<(Vec<u8>, &'static str), String> {
+        let written = all.lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        let elements = obs.tree.as_ref().map(|t| t.elements.as_slice()).unwrap_or_default();
+        let said: Vec<String> = elements.iter().map(|e| format!("{} {}", e.label, e.value.as_deref().unwrap_or_default())).collect();
+        let mut found = self.find(&written).await?;
+        found.extend(self.find(&said.join("\n")).await?);
+        let known: Vec<String> = {
+            let vault = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
+            found.iter().map(|s| s.text.trim().to_owned()).chain(vault.iter().map(|(_, r)| r.clone())).collect()
+        };
+        let mut boxes = Vec::new();
+        for real in &known {
+            for (from, _) in written.match_indices(real.as_str()) {
+                boxes.extend(lines_at(&all.lines, from, from + real.len()));
+            }
+        }
+        // What is in front is known better from what it says than by reading.
+        boxes.extend(elements.iter().zip(&said).filter(|(e, s)| e.secure || known.iter().any(|k| s.contains(k.as_str()))).map(|(e, _)| e.frame));
+        let size = obs.frame.as_ref().map(|f| (f.width, f.height));
+        paint_over(&all.frame, &boxes, size).map(|p| (p, "image/jpeg"))
     }
 }
 
-fn paint_over(frame: &Frame, boxes: &[stoop_platform::Rect]) -> Result<Vec<u8>, String> {
+/// Where the lines are that hold the bytes `from..to` of all of them, joined.
+fn lines_at(lines: &[(String, Rect)], from: usize, to: usize) -> Vec<Rect> {
+    let mut start = 0;
+    let mut out = Vec::new();
+    for (text, at) in lines {
+        let end = start + text.len();
+        if start < to && end > from {
+            out.push(*at);
+        }
+        start = end + 1;
+    }
+    out
+}
+
+/// The picture with `boxes` black, made `size` if one is given.
+fn paint_over(frame: &Frame, boxes: &[Rect], size: Option<(u32, u32)>) -> Result<Vec<u8>, String> {
     let mut img = image::load_from_memory(&frame.encoded).map_err(|e| format!("the picture is damaged: {e}"))?.to_rgb8();
     let (w, h) = img.dimensions();
     let clamp = |v: f64, max: u32| v.clamp(0.0, f64::from(max)) as u32;
@@ -177,6 +217,9 @@ fn paint_over(frame: &Frame, boxes: &[stoop_platform::Rect]) -> Result<Vec<u8>, 
                 img.put_pixel(px, py, image::Rgb([40, 40, 40]));
             }
         }
+    }
+    if let Some((w, h)) = size.filter(|s| *s != (w, h)) {
+        img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
     }
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
@@ -283,9 +326,7 @@ pub(crate) mod tests {
             frame: None,
             tree: Some(ElementTree { app: app.clone(), window_title: None, document_url: url.map(Into::into), elements, truncated: false }),
             focus: FocusContext { app: Some(app), document_url: url.map(Into::into), ..Default::default() },
-            windows: vec![],
-            untold: vec![],
-            dialogs: vec![],
+            ..Default::default()
         }
     }
 
@@ -361,6 +402,29 @@ pub(crate) mod tests {
         assert_eq!(mime, "image/jpeg");
         assert!(img.get_pixel(20, 15).0[0] < 90, "over the address");
         assert!(img.get_pixel(70, 15).0[0] > 200, "not over the weather");
+    }
+
+    #[tokio::test]
+    async fn the_whole_screen_leaves_with_what_was_read_in_it_painted_over() {
+        let mut obs = screen("Safari", None, vec![]);
+        obs.frame = Some(Frame { width: 50, height: 25, scale: 1.0, ..picture() });
+        let at = |x: f64, y: f64| Rect { x, y, w: 10.0, h: 5.0 };
+        let lines = vec![("Weather".into(), at(40.0, 25.0)), ("write to kim@example.com".into(), at(15.0, 35.0)), ("News".into(), at(40.0, 35.0))];
+        let all = WholeScreen { frame: picture(), lines };
+        let (sent, _) = boundary(false).whole(&all, &obs).await.expect("a picture");
+        let img = image::load_from_memory_with_format(&sent, image::ImageFormat::Jpeg).expect("a jpeg").to_rgb8();
+        assert_eq!(img.dimensions(), (50, 25), "places in it are those of the picture before");
+        assert!(img.get_pixel(10, 17).0[0] < 90, "over the address");
+        assert!(img.get_pixel(35, 7).0[0] > 200 && img.get_pixel(35, 17).0[0] > 200, "not over the rest");
+        assert!(boundary(true).whole(&all, &obs).await.is_err(), "nothing is sent unchecked");
+    }
+
+    #[test]
+    fn personal_data_over_two_lines_is_found_in_both() {
+        let at = |y: f64| Rect { x: 0.0, y, w: 1.0, h: 1.0 };
+        let lines = [("Ship to 12 Elm".to_owned(), at(1.0)), ("Street, Reno".into(), at(2.0)), ("Total".into(), at(3.0))];
+        assert_eq!(lines_at(&lines, 8, 21), [at(1.0), at(2.0)]);
+        assert_eq!(lines_at(&lines, 15, 21), [at(2.0)]);
     }
 
     #[test]

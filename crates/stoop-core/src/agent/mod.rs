@@ -16,10 +16,10 @@ use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use tokio_util::sync::CancellationToken;
 use stoop_platform::{
-    AppInfo, CaptureTarget, ElementAction, KeyOp, MouseButton, Platform, PlatformError, Point, PointerOp, TreeScope,
+    AppInfo, CaptureTarget, ElementAction, KeyOp, MouseButton, Platform, PlatformError, Point, PointerOp, TreeScope, Under,
 };
 
-pub use hands::{Acted, Hands, Went};
+pub use hands::{Acted, Hands, Went, WholeScreen};
 pub use observe::Observation;
 pub use steer::{Steer, SteerReceiver, SteerSender, SteerSource, await_user_steering, take_steering};
 pub use tools::{Target, Tool, ToolSet};
@@ -909,7 +909,11 @@ is what you mean, make the click again and it will run.",
                 e.id
             ));
         }
-        let (mut action, plan) = match self.propose(&tool, call, obs) {
+        let over = match self.over(&tool, obs).await {
+            Ok(o) => o,
+            Err(why) => return StepResult::Continue(format!("Not run: {why}.")),
+        };
+        let (mut action, plan) = match self.propose(&tool, call, obs, over.as_ref()) {
             Ok(x) => x,
             Err(e) => return StepResult::Continue(e),
         };
@@ -1087,20 +1091,45 @@ is what you mean, make the click again and it will run.",
         }
     }
 
+    /// What of a panel over the windows a tool aims at, when it aims at a
+    /// place in the picture. Such a panel is never in front, so the outline
+    /// of the app that is would name what lies under it instead.
+    async fn over(&self, tool: &Tool, obs: &Observation) -> Result<Option<Under>, String> {
+        let Some(at) = aimed_at(tool).filter(|t| matches!(t, Target::Pixel { .. })).and_then(|t| obs.resolve(t).ok()) else { return Ok(None) };
+        let told = match self.platform.accessibility() {
+            Some(ax) => match ax.under(at).await {
+                Err(PlatformError::Refused(why)) => return Err(why),
+                u => u.ok().flatten(),
+            },
+            None => None,
+        };
+        let apps = self.platform.apps();
+        let found = told.or_else(|| {
+            let panel = apps.overlays().ok()?.into_iter().find(|w| w.frame.contains(at))?;
+            Some(Under { app: panel.app, role: String::new(), label: String::new(), secure: false })
+        });
+        let Some(mut u) = found.filter(|u| obs.app().is_none_or(|f| f.pid != u.app.pid)) else { return Ok(None) };
+        // A window can be switched to.
+        if apps.app_at(at).ok().flatten().is_some_and(|w| w.pid == u.app.pid) {
+            return Ok(None);
+        }
+        if obs.unnamed.contains(&u.app.pid) {
+            u.label.clear();
+        }
+        Ok(Some(u))
+    }
+
     /// Turns a tool call into the gate's view of it and an executable plan.
-    fn propose(&self, tool: &Tool, call: &ToolCall, obs: &Observation) -> Result<(ProposedAction, Vec<Exec>), String> {
+    /// `over` is what it aims at, if that is not in the app in front.
+    fn propose(&self, tool: &Tool, call: &ToolCall, obs: &Observation, over: Option<&Under>) -> Result<(ProposedAction, Vec<Exec>), String> {
         // A pointer lands on whatever window is there. The agent acts only in
         // the app in front, whose outline it was shown, so a point on another
         // app's window is refused: the model switches to that app first.
-        let lands_on = match tool {
-            Tool::Click { target, .. } | Tool::Drag { from: target, .. } => Some(*target),
-            Tool::Scroll { target, .. } | Tool::TypeText { target, .. } => *target,
-            _ => None,
-        };
-        let app_id = obs.app_id();
+        let lands_on = aimed_at(tool);
+        let app_id = over.map_or_else(|| obs.app_id(), |u| u.app.id.clone());
         let front = obs.app();
-        let app_name = front.map(|a| a.name.clone()).unwrap_or_else(|| app_id.clone());
-        let surface = obs.origin();
+        let app_name = over.map(|u| &u.app).or(front).map(|a| a.name.clone()).unwrap_or_else(|| app_id.clone());
+        let surface = over.map_or_else(|| obs.origin(), |u| Origin::App(u.app.id.clone()));
         // Screen actions go only to an app among the listed windows: those
         // are the windows the agent may work in, all of them unless the
         // session is limited to some.
@@ -1114,6 +1143,7 @@ is what you mean, make the click again and it will run.",
                 | Tool::Press { .. }
         );
         if drives_screen
+            && over.is_none()
             && !obs.windows.is_empty()
             && !front.is_some_and(|f| obs.windows.iter().any(|w| w.app.pid == f.pid))
         {
@@ -1126,7 +1156,7 @@ is what you mean, make the click again and it will run.",
         if let Some(other) = lands_on
             .and_then(|t| obs.resolve(t).ok())
             .and_then(|p| self.platform.apps().app_at(p).ok().flatten())
-            .filter(|a| front.map_or(a.id != app_id, |f| a.pid != f.pid))
+            .filter(|a| over.is_none() && front.map_or(a.id != app_id, |f| a.pid != f.pid))
         {
             return Err(format!(
                 "Not run: that is on a window of {}, and {app_name} is in front. To work in {}, switch to its window first.",
@@ -1137,6 +1167,10 @@ is what you mean, make the click again and it will run.",
         let info = |t: Target| -> (Option<TargetInfo>, String, Point) {
             let el = obs.element(t).or_else(|| obs.resolve(t).ok().and_then(|p| obs.element_at(p)));
             let p = obs.resolve(t).unwrap_or(Point { x: 0.0, y: 0.0 });
+            if let Some(u) = over {
+                let what = if u.label.is_empty() { format!("a place in a panel, ({:.0}, {:.0}),", p.x, p.y) } else { format!("{} \"{}\"", u.role, u.label) };
+                return (Some(TargetInfo { role: u.role.clone(), label: u.label.clone(), secure: u.secure }), what, p);
+            }
             let ti = el.map(|e| TargetInfo { role: e.role.clone(), label: e.label.clone(), secure: e.secure });
             let desc = el.map(|e| format!("{} \"{}\"", e.role, e.label)).unwrap_or_else(|| format!("({:.0}, {:.0})", p.x, p.y));
             (ti, desc, p)
@@ -1347,9 +1381,15 @@ is what you mean, make the click again and it will run.",
                     } else {
                         let before = apps.frontmost().ok().map(|a| a.pid);
                         let app = if is_web_address(&target) { None } else { apps.installed(&target) };
+                        let panels: HashSet<u64> = apps.overlays().unwrap_or_default().iter().map(|w| w.id).collect();
                         apps.open(&target).await?;
                         match app {
-                            Some(app) if !self.came_forward(&app).await => {
+                            Some(app) if !self.came_forward(&app).await => 'behind: {
+                                // Some only put up a panel, and stay in the background.
+                                if apps.overlays().unwrap_or_default().iter().any(|w| !panels.contains(&w.id)) {
+                                    out = format!("{} was opened, and there is a new panel over the windows.", app.name);
+                                    break 'behind;
+                                }
                                 let front = apps.frontmost().map(|a| a.name).unwrap_or_default();
                                 let shows = apps.windows().is_ok_and(|ws| ws.iter().any(|w| w.app.id == app.id));
                                 let shows = if shows { "It has a window on the screen, behind others" } else { "It shows no window" };
@@ -1501,7 +1541,11 @@ is what you mean, make the click again and it will run.",
             Err(PlatformError::Refused(_)) => None,
             f => f?,
         };
-        Ok(Observation { frame, tree, focus, windows, untold: Vec::new(), dialogs })
+        let front = tree.as_ref().map(|t| t.app.pid).or(focus.app.as_ref().map(|a| a.pid));
+        let mut over = self.platform.apps().overlays().unwrap_or_default();
+        // Menus and the like of the app in front are among its elements.
+        over.retain(|w| Some(w.app.pid) != front);
+        Ok(Observation { frame, tree, focus, windows, dialogs, over, ..Observation::default() })
     }
 
     /// Brings the app the task works in back to the front if something else
@@ -1715,6 +1759,15 @@ enum Exec {
     AppAction(String, Option<String>),
 }
 
+/// Where the pointer goes for a tool.
+fn aimed_at(t: &Tool) -> Option<Target> {
+    match t {
+        Tool::Click { target, .. } | Tool::Drag { from: target, .. } => Some(*target),
+        Tool::Scroll { target, .. } | Tool::TypeText { target, .. } => *target,
+        _ => None,
+    }
+}
+
 fn uses_screen_target(t: &Tool) -> bool {
     match t {
         // Window ids are numbered front to back, which an action can change.
@@ -1736,6 +1789,12 @@ fn is_browser(app_id: &str) -> bool {
         "org.mozilla.firefox",
         "com.microsoft.edgemac",
         "com.brave.browser",
+        "com.operasoftware.opera",
+        "com.vivaldi.vivaldi",
+        "org.chromium.chromium",
+        "com.duckduckgo.macos.browser",
+        "com.kagi.kagimacos",
+        "app.zen-browser.zen",
         "company.thebrowser.browser",
         "chrome.exe",
         "msedge.exe",

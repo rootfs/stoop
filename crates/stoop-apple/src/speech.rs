@@ -270,6 +270,12 @@ impl Transcribe for SystemEars {
     }
 }
 
+/// The languages of this Mac's user as macOS knows them, the first choice
+/// first, such as `en-US`.
+pub fn languages() -> Vec<String> {
+    objc2_foundation::NSLocale::preferredLanguages().iter().map(|l| l.to_string()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
