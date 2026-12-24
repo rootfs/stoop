@@ -66,6 +66,8 @@ Apple silicon, macOS 14 or later, about 6 GB of free memory for speech.
    brew install --cask rootfs/tap/stoop
    ```
 
+   If you have Copilot CLI from npm, Homebrew stops there: run `npm uninstall -g @github/copilot` first.
+
    Or get the `.dmg` from [Releases](https://github.com/rootfs/stoop/releases), drag Stoop to Applications, and install Copilot CLI yourself.
 2. Run `copilot`, and sign in with `/login`. It needs a Copilot plan.
 3. Open Stoop, read the notice, grant what it asks for, and press **⌥Space**. For a wake phrase, choose *Set Up “Hey Stoop”…* in its menu.
