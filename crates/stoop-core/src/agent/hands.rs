@@ -12,14 +12,14 @@ use std::sync::Arc;
 
 use futures::{FutureExt, StreamExt};
 use tokio_util::sync::CancellationToken;
-use stoop_platform::{AppInfo, AppWindow, CaptureTarget, Element, Frame, NoScreen, Platform, PlatformError, Rect, UserInputActivity};
+use stoop_platform::{AppInfo, AppWindow, CaptureTarget, Dialog, Element, Frame, NoScreen, Platform, PlatformError, Rect, UserInputActivity};
 
 use super::names;
 use super::observe::SeenScreen;
 use super::tools::{self, ToolSet};
 use super::{Agent, Observation, Outcome, StepResult, TaskState, UNTRUSTED_NOTE, general_tools, is_browser, is_screen_action, tool_apps};
 use crate::model::{ToolCall, ToolSpec};
-use crate::safety::{Origin, ProvenanceLedger, StepContext};
+use crate::safety::{Cleared, Origin, ProvenanceLedger, StepContext};
 
 /// Tools of the loop itself; whoever runs the loop has its own.
 const LOOPS_OWN: [&str; 5] = ["plan", "ask", "done", "recall", "app_action"];
@@ -34,6 +34,8 @@ const PAGE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 /// How often, and how long apart, it is checked whether an action that shows
 /// nothing brings up a panel.
 const PANEL_LOOKS: usize = 8;
+/// How soon it is looked whether a step shows already.
+const SOON: std::time::Duration = std::time::Duration::from_millis(80);
 const PANEL_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 /// Longest side of a picture that is read here: all there is of most screens.
 const READ_SIDE: u32 = 3456;
@@ -112,6 +114,31 @@ pub struct Hands {
     screened: (Option<f32>, Option<String>),
     withheld: Option<Withheld>,
     private: Option<PrivateApp>,
+    /// What the next call was cleared for with the list it is in.
+    cleared: Option<Cleared>,
+    /// Another step follows, planned on what is seen already.
+    goes_on: bool,
+}
+
+/// Where a list of steps was reviewed. Anywhere else, or with something new
+/// in the way, the same button can mean another thing.
+#[derive(PartialEq)]
+struct Place {
+    window: String,
+    page: Option<String>,
+    dialogs: Vec<Dialog>,
+    over: Vec<u64>,
+}
+
+impl Place {
+    fn of(obs: &Observation) -> Self {
+        Self {
+            window: obs.front_window(),
+            page: obs.document_url().map(str::to_owned),
+            dialogs: obs.dialogs.clone(),
+            over: obs.over.iter().map(|w| w.id).collect(),
+        }
+    }
 }
 
 /// Whether what is on this screen is not to be shown to any model.
@@ -168,6 +195,8 @@ impl Hands {
             screened: (None, None),
             withheld: None,
             private: None,
+            cleared: None,
+            goes_on: false,
         }
     }
 
@@ -417,6 +446,8 @@ impl Hands {
     /// trip for each. The screen is told once, as it is at the end.
     pub async fn act_all(&mut self, calls: &[ToolCall], cancel: &CancellationToken) -> Acted {
         let mut text = String::new();
+        let mut cleared = self.clear(calls, cancel).await;
+        let place = self.obs.as_ref().map(Place::of);
         let mut planned_on: Option<Vec<Element>> = None;
         let mut came_over = false;
         for (i, call) in calls.iter().enumerate() {
@@ -434,7 +465,12 @@ impl Hands {
                 return Acted { came_over, ..self.cut_short(text, i, &format!("{lost} is not on the screen any more"), calls.len()).await };
             }
             let ran = self.trajectory.len();
+            // An app's tool does the same wherever the user is.
+            let here = !is_screen_action(&call) || self.obs.as_ref().map(Place::of) == place;
+            self.cleared = cleared.get_mut(i).and_then(Option::take).filter(|_| here);
+            self.goes_on = !last;
             let a = self.act_quietly(&call, cancel).await;
+            (self.cleared, self.goes_on) = (None, false);
             if planned_on.is_none() {
                 planned_on = Some(a.1);
             }
@@ -469,6 +505,65 @@ impl Hands {
             }
         }
         Acted::new(text, None, Went::Well)
+    }
+
+    /// Has the steps reviewed together that can be told now: what they act on
+    /// is on the screen. The others are reviewed when their turn comes.
+    async fn clear(&mut self, calls: &[ToolCall], cancel: &CancellationToken) -> Vec<Option<Cleared>> {
+        if self.obs.is_none() && calls.iter().any(is_screen_action) && self.look(cancel).await.is_err() {
+            return Vec::new();
+        }
+        let Some(obs) = &self.obs else { return Vec::new() };
+        if self.withheld.as_ref().is_some_and(|w| w(obs)) {
+            return Vec::new();
+        }
+        let mut list = Vec::with_capacity(calls.len());
+        for call in calls {
+            let known = self.resolve_now(call, obs);
+            list.push(match known {
+                Some(c) => self.agent.foresee(&c, &self.native, obs).await,
+                None => None,
+            });
+        }
+        let started = std::time::Instant::now();
+        let ctx = StepContext {
+            user_request: self.request.clone(),
+            trajectory: self.trajectory.clone(),
+            screen_summary: obs.outline().chars().take(4000).collect(),
+            injection_score: self.screened.0,
+            injection_error: self.screened.1.clone(),
+            cleared: None,
+        };
+        let cleared = tokio::select! {
+            c = self.agent.gate.clear(&ctx, &list) => c,
+            () = cancel.cancelled() => Vec::new(),
+        };
+        tracing::debug!(ms = started.elapsed().as_millis(), of = calls.len(), cleared = cleared.iter().flatten().count(), "checked together");
+        cleared
+    }
+
+    /// The call with ids for names, if all it names is on the screen now.
+    fn resolve_now(&self, call: &ToolCall, obs: &Observation) -> Option<ToolCall> {
+        let mut call = call.clone();
+        if !is_screen_action(&call) || call.name == "open" {
+            return Some(call);
+        }
+        let mut args = serde_json::from_str::<serde_json::Value>(&call.arguments).ok()?;
+        let on = obs.tree.as_ref()?.elements.as_slice();
+        for key in ["target", "from", "to"] {
+            match args.get(key) {
+                None => {}
+                Some(serde_json::Value::String(name)) if names::is_id(name.trim()) => {}
+                Some(serde_json::Value::String(name)) => {
+                    let id = names::element(on, name, matches!(call.name.as_str(), "type_text" | "replace_text")).ok()?;
+                    args[key] = serde_json::Value::String(id.to_string());
+                }
+                // A place in the picture: what is there is told when it is its turn.
+                Some(_) => return None,
+            }
+        }
+        call.arguments = args.to_string();
+        Some(call)
     }
 
     /// Ends a run of steps early, with the screen as it is.
@@ -632,6 +727,7 @@ impl Hands {
             },
             injection_score: self.screened.0,
             injection_error: self.screened.1.clone(),
+            cleared: self.cleared.take(),
         };
         let before = self.trajectory.len();
         let mut screen_changed = false;
@@ -685,14 +781,23 @@ impl Hands {
         if ended.is_some() {
             return Acted::new(text, ended, went);
         }
+        let looking = std::time::Instant::now();
+        // With more to do here, it goes on as soon as this one shows. A page
+        // may show something first and the rest later.
+        let soon = SOON.min(self.agent.config.settle);
+        let brisk = ran && self.goes_on && !matches!(obs.origin(), Origin::Web(_));
         if ran {
             tokio::select! {
                 () = cancel.cancelled() => {}
-                () = tokio::time::sleep(self.agent.config.settle) => {}
+                () = tokio::time::sleep(if brisk { soon } else { self.agent.config.settle }) => {}
             }
         }
-        let looking = std::time::Instant::now();
         let mut seen = self.look(cancel).await.map(|_| ());
+        if brisk && self.obs.as_ref().is_some_and(|o| o.seen().reads_like(&was)) {
+            tokio::time::sleep(self.agent.config.settle.saturating_sub(looking.elapsed())).await;
+            self.state.seen.pop();
+            seen = self.look(cancel).await.map(|_| ());
+        }
         if ran && seen.is_ok() {
             seen = self.wait_for_page(&was, cancel).await;
         }

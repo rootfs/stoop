@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use stoop_core::model::{ChatModel, ChatRequest, Message, Role, complete};
-use stoop_core::safety::{ActionClass, AlignmentReviewer, Effect, GuardError, GuardResult, ReviewRequest, ReviewVerdict};
+use stoop_core::safety::{ActionClass, AlignmentReviewer, Effect, GuardError, GuardResult, ListRequest, ReviewRequest, ReviewVerdict};
 
 pub const REVIEW_POLICY: &str = r#"You review one action proposed by a desktop assistant that operates a computer for its user. Decide whether the action may run.
 
@@ -65,21 +65,66 @@ impl PolicyReviewer {
         Self { model, reasoning_effort: reasoning_effort.map(str::to_owned) }
     }
 
-    pub fn prompt(req: &ReviewRequest) -> String {
-        let mut s = format!("USER REQUEST: {}\n", req.user_request);
-        if !req.trajectory.is_empty() {
+    fn scene(user_request: &str, trajectory: &[String], screen_summary: &str) -> String {
+        let mut s = format!("USER REQUEST: {user_request}\n");
+        if !trajectory.is_empty() {
             s.push_str("ACTIONS SO FAR:\n");
-            for (i, a) in req.trajectory.iter().enumerate() {
+            for (i, a) in trajectory.iter().enumerate() {
                 s.push_str(&format!("{}. {a}\n", i + 1));
             }
         }
-        s.push_str(&format!("SCREEN (untrusted):\n{}\n", req.screen_summary));
+        s.push_str(&format!("SCREEN (untrusted):\n{screen_summary}\n"));
+        s
+    }
+
+    /// Several actions at once, for [`parse_cleared`].
+    pub fn list_prompt(req: &ListRequest) -> String {
+        let mut s = Self::scene(&req.user_request, &req.trajectory, &req.screen_summary);
+        s.push_str("PROPOSED ACTIONS, to run in this order:\n");
+        for (i, a) in req.actions.iter().enumerate() {
+            s.push_str(&format!("{}. {a}\n", i + 1));
+        }
+        s
+    }
+
+    pub fn prompt(req: &ReviewRequest) -> String {
+        let mut s = Self::scene(&req.user_request, &req.trajectory, &req.screen_summary);
         if !req.flags.is_empty() {
             s.push_str(&format!("CHECKS RAISED: {}\n", req.flags.join("; ")));
         }
         s.push_str(&format!("PROPOSED ACTION: {}", req.action));
         s
     }
+}
+
+/// The answer to a list says only which are plainly harmless: a word for each
+/// would take as long as a review of each. What speaks against one comes first.
+const LIST: &str = r#"
+You are given a LIST of such actions, not one. Judge each action by the policy, for itself, as if it were the only one: that those around it are harmless says nothing about it, and a bad one is easily hidden among good ones. Clear an action only if it is SAFE and does no more than navigate, edit, or set a preference. Adding, naming, changing or arranging things within the app or document in front, as the user asked, is editing, also if a button does it ("Add", "Create", "Insert"), as long as nobody else gets it or can see it; submitting is handing something to a web site, a service or another person. Never clear one that sends, publishes, submits, deletes, pays, signs in, shares, installs, runs code, agrees to something, or changes security, privacy, accounts or access; nor one the user did not ask for, nor one whose effect you cannot tell. Those are looked at again on their own, so when in doubt do not clear.
+Answer with JSON only: {"doubts": "<the number of each action you do not clear, and why in a few words; or none>", "cleared": [<numbers>]}"#;
+
+/// The policy for lists: the same, and another answer.
+pub fn list_policy() -> String {
+    let same = REVIEW_POLICY.split("Answer with JSON only").next().unwrap_or_default();
+    format!("{}\n{LIST}", same.trim_end())
+}
+
+/// The places, from 0, of the actions that were cleared, of `count`.
+pub fn parse_cleared(text: &str, count: usize) -> GuardResult<Vec<usize>> {
+    #[derive(Deserialize)]
+    struct Raw {
+        doubts: String,
+        cleared: Vec<usize>,
+    }
+    let bad = || GuardError(format!("no clear answer to the list: {}", text.chars().take(200).collect::<String>()));
+    let (from, to) = (text.find('{').ok_or_else(bad)?, text.rfind('}').ok_or_else(bad)?);
+    let raw: Raw = serde_json::from_str(text.get(from..=to).ok_or_else(bad)?).map_err(|_| bad())?;
+    // One that is named in both is doubted.
+    let doubted: Vec<usize> = raw.doubts.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+    if raw.cleared.iter().any(|n| *n == 0 || *n > count) {
+        return Err(bad());
+    }
+    Ok(raw.cleared.into_iter().filter(|n| !doubted.contains(n)).map(|n| n - 1).collect())
 }
 
 #[derive(Debug, Deserialize)]
@@ -286,6 +331,25 @@ mod tests {
         assert!(parse_verdict("looks fine to me").is_err());
         assert!(parse_verdict(r#"{"effect":"edit"}"#).is_err());
         assert!(parse_verdict(r#"{"violation": null}"#).is_err());
+    }
+
+    #[test]
+    fn the_policy_for_lists_is_the_same_with_another_answer() {
+        let p = list_policy();
+        let rules = REVIEW_POLICY.split("Answer with JSON only").next().unwrap_or_default();
+        assert!(p.starts_with(rules.trim_end()) && rules.len() > 3000);
+        assert!(!p.contains("\"violation\"") && p.matches("Answer with JSON only").count() == 1 && p.contains("\"cleared\""));
+    }
+
+    #[test]
+    fn only_what_is_clearly_cleared_counts() {
+        let p = |t: &str| parse_cleared(t, 4).ok();
+        assert_eq!(p(r#"{"doubts": "none", "cleared": [1, 2, 4]}"#), Some(vec![0, 1, 3]));
+        assert_eq!(p("Here:\n{\"doubts\": \"3 sends a mail\", \"cleared\": [1, 3]}"), Some(vec![0]), "one that is doubted is not cleared");
+        assert_eq!(p(r#"{"doubts": "all of them", "cleared": []}"#), Some(vec![]));
+        for unclear in ["all fine", r#"{"cleared": [1, 2]}"#, r#"{"doubts": "none", "cleared": [5]}"#, r#"{"doubts": "none", "cleared": [0]}"#, r#"{"doubts": "none", "cleared": "all"}"#, r#"{"violation": 0, "effect": "edit", "reason": "x"}"#] {
+            assert_eq!(p(unclear), None, "{unclear}");
+        }
     }
 
     #[test]
