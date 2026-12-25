@@ -958,6 +958,13 @@ is what you mean, make the click again and it will run.",
                 *blocks += 1;
                 self.ui.event(AgentEvent::Blocked { reason: reason.clone() });
                 self.record(&action, &outcome, None);
+                // It chose the place on a picture, and may have misread that.
+                if !ctx.sights.is_empty() && outcome.review.is_some() {
+                    return StepResult::Continue(format!(
+                        "BLOCKED by the safety gate: {reason}. What is at that place may not be what you took it for. If you meant something \
+else on the screen, look again and aim at that. If you did mean this, leave it, and tell the user what you were trying to do and why it was stopped."
+                    ));
+                }
                 return StepResult::Continue(outcome.agent_message().unwrap_or_default());
             }
             // Nobody is told of it in time to stop it.

@@ -125,6 +125,41 @@ fn captures_a_downscaled_frame_in_memory() {
 }
 
 #[test]
+#[ignore = "needs Screen Recording permission"]
+fn a_part_of_the_screen_is_what_the_whole_shows_there() {
+    let pixels = |f: &stoop_platform::Frame| {
+        let mut r = png::Decoder::new(std::io::Cursor::new(f.encoded.to_vec())).read_info().unwrap();
+        let mut out = vec![0; r.output_buffer_size().unwrap()];
+        r.next_frame(&mut out).unwrap();
+        out
+    };
+    let p = MacPlatform::new();
+    let screen = p.screen().unwrap();
+    let main = block_on(screen.displays()).unwrap().into_iter().find(|d| d.main).unwrap();
+    let whole = block_on(screen.capture(CaptureTarget::Display(main.id), 0)).unwrap();
+    // The first reaches over the corner of the display.
+    for (x, y, w, h) in [(-100.0, -60.0, 400.0, 160.0), (300.0, 0.0, 300.0, 120.0)] {
+        let asked = stoop_platform::Rect { x: main.frame.x + x, y: main.frame.y + y, w, h };
+        let t = std::time::Instant::now();
+        let part = block_on(screen.capture_part(asked, std::sync::Arc::new(|_| false))).unwrap();
+        println!("{} x {} in {} ms", part.width, part.height, t.elapsed().as_millis());
+        let on = asked.intersection(&main.frame).unwrap();
+        assert_eq!((part.origin.x, part.origin.y, part.scale), (on.x, on.y, whole.scale));
+        let (left, top) = whole.to_pixel(part.origin);
+        let (all, some, row) = (pixels(&whole), pixels(&part), part.width as usize * 3);
+        let same = (0..part.height as usize)
+            .flat_map(|y| {
+                let from = ((top as usize + y) * whole.width as usize + left as usize) * 3;
+                all[from..from + row].iter().zip(&some[y * row..(y + 1) * row])
+            })
+            .filter(|(a, b)| a.abs_diff(**b) < 24)
+            .count();
+        // Something may move meanwhile.
+        assert!(same * 100 > some.len() * 95, "{same} of {}", some.len());
+    }
+}
+
+#[test]
 #[ignore = "prints whether this process is trusted for Accessibility"]
 fn ax_trust_check() {
     let p = MacPlatform::new();

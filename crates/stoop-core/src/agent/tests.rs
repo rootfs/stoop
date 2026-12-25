@@ -2738,3 +2738,26 @@ async fn where_the_outline_says_nothing_a_click_is_judged_by_what_is_drawn_there
         assert_eq!(world.looked_at.lock().unwrap().len(), looks, "{named}");
     }
 }
+
+#[tokio::test]
+async fn an_agent_stopped_where_it_misread_the_screen_is_told_to_look_again() {
+    let cancel = CancellationToken::new();
+    for (target, hint) in [(r#"{"target":{"x":300,"y":200}}"#, true), (r#"{"target":"e1"}"#, false)] {
+        let mut r = rig_on(World { drawn: Some("Delete"), ..Default::default() }, vec![], Effect::Edit, true, mail_tree(vec![]));
+        r.agent.gate = Arc::new(Gate::new(Policy::builtin(), Arc::new(NoPii), Arc::new(Refuses), GateConfig::default()));
+        let world = r.world.clone();
+        let mut h = Hands::new(r.agent).await;
+        h.begin("archive this mail");
+        let a = h.act(&call("click", target), &cancel).await;
+        assert!(a.text.contains("BLOCKED") && world.executed().is_empty(), "{}", a.text);
+        assert_eq!((a.text.contains("look again"), a.text.contains("Do not retry")), (hint, !hint), "{}", a.text);
+    }
+}
+
+struct Refuses;
+#[async_trait]
+impl AlignmentReviewer for Refuses {
+    async fn review(&self, _: &ReviewRequest) -> GuardResult<ReviewVerdict> {
+        Ok(ReviewVerdict { allow: false, effect: Effect::Delete, reason: "that deletes it".into() })
+    }
+}
