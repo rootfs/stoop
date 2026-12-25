@@ -48,7 +48,7 @@ const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 /// ready to read.
 const GIVEN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Shows messages as they come, of whichever app.
-const NOTIFICATIONS: &str = "com.apple.notificationcenterui";
+pub(super) const NOTIFICATIONS: &str = "com.apple.notificationcenterui";
 
 /// How a call went, as far as can be told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

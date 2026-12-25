@@ -1164,7 +1164,7 @@ and say in your report that it is still to be done."
         let apps = self.platform.apps();
         let found = told.or_else(|| {
             let panel = apps.overlays().ok()?.into_iter().find(|w| w.frame.contains(at))?;
-            Some(Under { app: panel.app, role: String::new(), label: String::new(), secure: false })
+            Some(Under { app: panel.app, role: String::new(), label: String::new(), secure: false, frame: None })
         });
         let Some(mut u) = found.filter(|u| obs.app().is_none_or(|f| f.pid != u.app.pid)) else { return Ok(None) };
         // A window can be switched to.
@@ -1227,7 +1227,12 @@ and say in your report that it is still to be done."
             let p = obs.resolve(t).unwrap_or(Point { x: 0.0, y: 0.0 });
             // The outline does not say what is there, but it was looked at.
             if let Some(s) = sight::found(sights, p) {
-                let place = format!("a place{}, ({:.0}, {:.0}),", if over.is_some() { " in a panel" } else { "" }, p.x, p.y);
+                let whose = match &s.elsewhere {
+                    Some(app) => format!(" in a window of {app}"),
+                    None if over.is_some() => " in a panel".into(),
+                    None => String::new(),
+                };
+                let place = format!("a place{whose}, ({:.0}, {:.0}),", p.x, p.y);
                 return match (&s.told, s.text().map(preview)) {
                     (Some(t), _) => (Some(t.clone()), format!("{} \"{}\"", t.role, t.label), p),
                     // A role of its own, so that no rule takes it for a field.

@@ -71,6 +71,8 @@ pub trait InjectionDetector: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct Sight {
     pub at: Point,
+    /// The app whose window is there, if it is not the one in front.
+    pub elsewhere: Option<String>,
     /// What macOS says is there when asked about this very place.
     pub told: Option<TargetInfo>,
     pub picture: Option<Picture>,
@@ -1108,7 +1110,7 @@ mod tests {
     async fn what_nobody_could_tell_is_held_even_if_the_reviewer_lets_it_pass() {
         let frame = Frame { encoded: vec![0].into(), mime: "image/png", width: 480, height: 320, origin: Point { x: 0.0, y: 0.0 }, scale: 1.0 };
         let picture = |text: &str, y: f64| Some(Picture { frame: frame.clone(), lines: vec![(text.into(), Rect { x: 210.0, y, w: 60.0, h: 12.0 })], elements: vec![] });
-        let sight = |told: Option<&str>, picture| Sight { at: Point { x: 240.0, y: 160.0 }, told: told.map(|l| TargetInfo { role: "button".into(), label: l.into(), secure: false }), picture };
+        let sight = |told: Option<&str>, picture| Sight { at: Point { x: 240.0, y: 160.0 }, elsewhere: None, told: told.map(|l| TargetInfo { role: "button".into(), label: l.into(), secure: false }), picture };
         let click = ProposedAction { tool: "click".into(), payload: None, ..typing("", "org.gimp", None) };
         let blind = gate(FakePii(vec![], false), allow(Effect::Edit)).0;
         let sees = Gate::new(Policy::builtin(), Arc::new(FakePii(vec![], false)), Arc::new(Looks), GateConfig::default());

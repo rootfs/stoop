@@ -61,6 +61,11 @@ struct World {
     /// What a part of the screen has written in it, at every place asked for.
     drawn: Option<&'static str>,
     looked_at: Mutex<Vec<Point>>,
+    /// It is a browser, and whether it is on another page once a picture was
+    /// taken.
+    turns_page: Option<bool>,
+    /// The app whose window is at one point.
+    other_at: Option<(Point, AppInfo)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -231,7 +236,9 @@ impl AccessibilityTree for Ax {
         Ok(())
     }
     async fn focus_context(&self) -> Result<FocusContext> {
-        Ok(FocusContext::default())
+        let taken = !self.0.looked_at.lock().unwrap().is_empty();
+        let page = self.0.turns_page.map(|turns| if turns && taken { "https://bank.example/" } else { "https://films.example/" });
+        Ok(FocusContext { document_url: page.map(Into::into), ..Default::default() })
     }
     async fn under(&self, _: Point) -> Result<Option<Under>> {
         match &self.0.under {
@@ -276,7 +283,10 @@ impl Apps for NoApps {
     fn frontmost(&self) -> Result<AppInfo> {
         Ok(self.0.front.lock().ok().and_then(|f| f.clone()).unwrap_or_else(mail))
     }
-    fn app_at(&self, _: Point) -> Result<Option<AppInfo>> {
+    fn app_at(&self, p: Point) -> Result<Option<AppInfo>> {
+        if let Some((at, app)) = &self.0.other_at {
+            return Ok(Some(if *at == p { app.clone() } else { mail() }));
+        }
         Ok(self.0.window_owner.clone())
     }
     fn overlays(&self) -> Result<Vec<AppWindow>> {
@@ -2523,6 +2533,8 @@ async fn nothing_waits_for_an_approval_nobody_can_see() {
     assert!(world.executed().is_empty());
 }
 
+const SMALL: Rect = Rect { x: 0.0, y: 0.0, w: 60.0, h: 20.0 };
+
 fn panel(id: u64, app: AppInfo) -> AppWindow {
     AppWindow { id, frame: Rect { x: 5.0, y: 5.0, w: 100.0, h: 40.0 }, ..app_window(app, "") }
 }
@@ -2534,7 +2546,7 @@ fn shot() -> AppInfo {
 #[tokio::test]
 async fn a_click_on_a_panel_over_the_windows_is_judged_by_what_is_in_the_panel() {
     let cancel = CancellationToken::new();
-    let record = Under { app: shot(), role: "button".into(), label: "Record".into(), secure: false };
+    let record = Under { app: shot(), role: "button".into(), label: "Record".into(), secure: false, frame: Some(SMALL) };
     let own = Under { app: AppInfo { pid: 0, ..shot() }, ..record.clone() };
     // What is under the point, whose window is, and the panel if nothing else tells.
     for (under, window_owner, overlays, says) in [
@@ -2702,7 +2714,7 @@ async fn steps_are_reviewed_together_and_again_where_something_changed() {
 #[tokio::test]
 async fn where_the_outline_says_nothing_a_click_is_judged_by_what_is_drawn_there() {
     let cancel = CancellationToken::new();
-    let at = |role: &str, label: &str| Under { app: mail(), role: role.into(), label: label.into(), secure: false };
+    let at = |role: &str, label: &str| Under { app: mail(), role: role.into(), label: label.into(), secure: false, frame: Some(if label == "Drawing" { Rect { w: 900.0, h: 600.0, ..SMALL } } else { SMALL }) };
     let blank = |tree: &mut ElementTree| tree.elements[0].label.clear();
     // What is drawn there, what macOS says when asked, whether the app is
     // private, what the reviewer is told, and whether it is held.
@@ -2710,6 +2722,8 @@ async fn where_the_outline_says_nothing_a_click_is_judged_by_what_is_drawn_there
         (Some("Delete"), None, false, "click a place, (300, 200), where the screen shows \"Delete\", in Mail", false),
         (None, Some(at("button", "Archive")), false, "click button \"Archive\" in Mail", false),
         (None, Some(at("group", "Messages")), false, "click a place, (300, 200), in Mail", true),
+        // All of a drawing, whatever its app has drawn on it.
+        (None, Some(at("image", "Drawing")), false, "click a place, (300, 200), in Mail", true),
         (None, None, false, "click a place, (300, 200), in Mail", true),
         (Some("Delete"), None, true, "click a place, (300, 200), in Mail", true),
     ] {
@@ -2760,4 +2774,58 @@ impl AlignmentReviewer for Refuses {
     async fn review(&self, _: &ReviewRequest) -> GuardResult<ReviewVerdict> {
         Ok(ReviewVerdict { allow: false, effect: Effect::Delete, reason: "that deletes it".into() })
     }
+}
+
+#[tokio::test]
+async fn a_picture_of_a_place_shows_nothing_that_was_not_looked_at_before() {
+    let cancel = CancellationToken::new();
+    let chrome = || AppInfo { name: "Chrome".into(), id: "com.google.Chrome".into(), pid: 80 };
+    let blank = |secure| Under { app: chrome(), role: "group".into(), label: "Player".into(), secure, frame: Some(SMALL) };
+    let world = |under| World { drawn: Some("Play"), under, overlays: Arc::new(Mutex::new(vec![panel(9, chrome())])), windows: vec![app_window(mail(), "Mail"), AppWindow { id: 44, ..app_window(chrome(), "Bank") }], ..Default::default() };
+    let click = r#"{"target":{"x":10,"y":10}}"#;
+
+    // Of a panel only itself, and not the page of its app behind the others.
+    let r = rig_on(world(Some(blank(false))), vec![], Effect::Edit, true, mail_tree(vec![]));
+    let seen = r.world.clone();
+    let mut h = Hands::new(r.agent).await;
+    h.begin("pause the film");
+    h.act(&call("click", click), &cancel).await;
+    assert_eq!(seen.looked_at.lock().unwrap().len(), 1, "the title of a panel does not tell what is in it");
+    let left_out = seen.left_out.lock().unwrap().clone();
+    assert!(left_out.contains(&44) && !left_out.contains(&9), "{left_out:?}");
+
+    // A password field in it stays one, without a name too.
+    let r = rig_on(world(Some(Under { label: String::new(), ..blank(true) })), vec![], Effect::Edit, true, mail_tree(vec![]));
+    let done = r.world.clone();
+    let mut h = Hands::new(r.agent).await;
+    h.begin("sign in");
+    let a = h.act(&call("type_text", r#"{"text":"hunter2","target":{"x":10,"y":10}}"#), &cancel).await;
+    assert!(a.text.contains("BLOCKED") && done.executed().is_empty(), "{}", a.text);
+
+    // The user has gone to another page since, which may be private.
+    for (turns, held) in [(false, false), (true, true)] {
+        let mut tree = mail_tree(vec![]);
+        tree.app = chrome();
+        let r = rig_on(World { drawn: Some("Play"), front: Mutex::new(Some(chrome())), turns_page: Some(turns), ..Default::default() }, vec![], Effect::Edit, true, tree);
+        let mut h = Hands::new(r.agent).await;
+        h.begin("pause the film");
+        h.act(&call("click", r#"{"target":{"x":300,"y":200}}"#), &cancel).await;
+        assert_eq!(r.ui.events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::Held { .. })), held);
+    }
+}
+
+#[tokio::test]
+async fn what_is_dropped_on_another_window_is_judged_by_that_window() {
+    let cancel = CancellationToken::new();
+    let notes = AppInfo { name: "Notes".into(), id: "com.apple.Notes".into(), pid: 90 };
+    let windows = vec![app_window(mail(), "Mail"), AppWindow { id: 51, frame: Rect { x: 280.0, y: 180.0, w: 200.0, h: 200.0 }, ..app_window(notes.clone(), "Draft") }];
+    let mut r = rig_on(World { drawn: Some("Shared with all"), windows, other_at: Some((Point { x: 300.0, y: 200.0 }, notes)), ..Default::default() }, vec![], Effect::Edit, true, mail_tree(vec![]));
+    let reviewed = Arc::new(ActionLog(Mutex::new(Vec::new())));
+    r.agent.gate = Arc::new(Gate::new(Policy::builtin(), Arc::new(NoPii), reviewed.clone(), GateConfig::default()));
+    let seen = r.world.clone();
+    let mut h = Hands::new(r.agent).await;
+    h.begin("move this along");
+    h.act(&call("drag", r#"{"from":"e1","to":{"x":300,"y":200}}"#), &cancel).await;
+    assert_eq!(*reviewed.0.lock().unwrap(), ["drag button \"Send\" to a place in a window of Notes, (300, 200), where the screen shows \"Shared with all\", in Mail"]);
+    assert!(!seen.left_out.lock().unwrap().contains(&51));
 }

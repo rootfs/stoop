@@ -101,6 +101,8 @@ To remove it: `brew uninstall --cask stoop`, or with `--zap` to delete its setti
 - **Personal data is swapped for stand-ins** such as `[email-1]`, and put back only here. A model finds it and can miss some,
   so list apps and sites that must never be shown under `private`; mail, chat and password apps already are.
 - **Risky actions are checked.** Sending can be stopped by a word; paying needs your finger.
+- **A click is checked against what is really there.** Where an app does not describe its buttons, Stoop takes a picture of that spot
+  itself, and the reviewing model sees it with the personal data found in it blacked out. If nobody can tell what is there, you get 3 s to stop it.
 
 <p align="center"><img src="assets/asks.png" width="360" alt="About to send a message: say stop, or press the button"> <img src="assets/touch-id.png" width="360" alt="Paying a bill: confirm with Touch ID"></p>
 

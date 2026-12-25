@@ -437,12 +437,14 @@ pub struct Keyboard {
 }
 
 /// What is drawn at a point of the screen, in whichever app.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Under {
     pub app: AppInfo,
     pub role: String,
     pub label: String,
     pub secure: bool,
+    /// How much of the screen it takes up, if that is told.
+    pub frame: Option<Rect>,
 }
 
 #[async_trait]

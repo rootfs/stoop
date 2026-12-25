@@ -5,8 +5,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use stoop_platform::{AppInfo, AppWindow, Element, Point, Rect, takes_text};
+use stoop_platform::{AppInfo, AppWindow, Element, FocusContext, LeaveOut, Point, Rect, takes_text};
 
+use super::hands::NOTIFICATIONS;
 use super::{Agent, Observation, Target, Tool, is_browser};
 use crate::model::ToolCall;
 use crate::safety::{Checks, Picture, Sight, StepContext, TargetInfo};
@@ -27,13 +28,18 @@ fn holds_others(role: &str) -> bool {
     )
 }
 
+/// Whether the name of something says what is at a point in it.
+fn names_the_place(role: &str, label: &str, frame: Option<Rect>) -> bool {
+    let reading = matches!(role, "text" | "heading");
+    !label.trim().is_empty() && !holds_others(role) && (reading || frame.is_some_and(|f| f.area() <= ONE_CONTROL))
+}
+
 /// Whether the outline says what is hit, aiming at `e` by its id or, `placed`,
 /// at a point in it.
 fn says_what(e: &Element, placed: bool) -> bool {
     let value_tells = matches!(e.role.as_str(), "text" | "heading" | "cell" | "link" | "popup_button" | "menu_button");
-    let named = !e.label.trim().is_empty() || value_tells && e.value.as_ref().is_some_and(|v| !v.trim().is_empty());
-    let reading = matches!(e.role.as_str(), "text" | "heading");
-    takes_text(&e.role) || named && !(placed && (holds_others(&e.role) || !reading && e.frame.area() > ONE_CONTROL))
+    let name = if e.label.trim().is_empty() && value_tells { e.value.as_deref().unwrap_or_default() } else { &e.label };
+    takes_text(&e.role) || if placed { names_the_place(&e.role, name, Some(e.frame)) } else { !name.trim().is_empty() }
 }
 
 /// Where an action lands that does something there.
@@ -66,22 +72,30 @@ impl Agent {
             let placed = matches!(target, Target::Pixel { .. });
             // One's own window, which is not clicked at all, is an error here.
             let Ok(over) = self.over_at(target, obs).await else { continue };
+            let other = match &over {
+                None if placed => self.platform.apps().app_at(at).ok().flatten().filter(|a| obs.app().is_some_and(|f| f.pid != a.pid)),
+                _ => None,
+            };
             let mut told = None;
-            let whose = match &over {
-                Some(u) if !u.label.trim().is_empty() => continue,
-                Some(u) => Some(u.app.clone()).filter(|a| !obs.unnamed.contains(&a.pid)),
-                None => {
+            let seen = match (&over, &other) {
+                // A rule goes by what kind of field it is.
+                (Some(u), _) if u.secure || names_the_place(&u.role, &u.label, u.frame) => continue,
+                (Some(u), _) => Some(u.app.clone()).filter(|a| !obs.unnamed.contains(&a.pid)).map(|a| self.only(&obs.over, &a, at)),
+                // Something is dropped there. Which page a browser shows in the
+                // back is not known.
+                (None, Some(app)) => Some(app.clone()).filter(|a| !is_browser(&a.id)).map(|a| self.only(&obs.windows, &a, at)),
+                (None, None) => {
                     if obs.element(target).or_else(|| obs.element_at(at)).is_some_and(|e| says_what(e, placed)) {
                         continue;
                     }
                     told = self.told_at(at, obs, placed).await;
-                    obs.app().cloned()
+                    obs.app().cloned().map(|a| self.front(obs, a))
                 }
             };
-            let may = !hidden && whose.as_ref().is_some_and(shown);
-            let picture = match (&told, whose.filter(|_| may)) {
-                (None, Some(app)) => tokio::time::timeout(LOOK, self.picture_of(at, obs, app.pid)).await.ok().flatten(),
-                _ => None,
+            let seen = seen.filter(|(app, _)| told.is_none() && !hidden && app.id != NOTIFICATIONS && shown(app));
+            let picture = match seen {
+                Some((_, leave_out)) => tokio::time::timeout(LOOK, self.picture_of(at, obs, leave_out)).await.ok().flatten(),
+                None => None,
             };
             if let Some(p) = &picture {
                 let words: Vec<String> = p.lines.iter().map(|(t, _)| t.clone()).collect();
@@ -90,33 +104,62 @@ impl Agent {
                 ctx.injection_error = ctx.injection_error.take().or(error);
             }
             tracing::debug!(told = told.is_some(), seen = picture.is_some(), "looked at what the outline leaves out");
-            ctx.sights.push(Sight { at, told, picture });
+            ctx.sights.push(Sight { at, elsewhere: other.map(|a| a.name), told, picture });
         }
     }
 
     /// Asked about one place, an app may name what its outline had no room for.
     async fn told_at(&self, at: Point, obs: &Observation, placed: bool) -> Option<TargetInfo> {
         let u = self.platform.accessibility().filter(|_| placed)?.under(at).await.ok()??;
-        let named = obs.app().is_some_and(|f| f.pid == u.app.pid) && !u.label.trim().is_empty() && !holds_others(&u.role);
-        (u.secure || named).then_some(TargetInfo { role: u.role, label: u.label, secure: u.secure })
+        let named = names_the_place(&u.role, &u.label, u.frame);
+        (obs.app().is_some_and(|f| f.pid == u.app.pid) && (u.secure || named)).then_some(TargetInfo { role: u.role, label: u.label, secure: u.secure })
     }
 
-    /// The part of the screen around `at` with nothing in it but the app that
-    /// is hit, and the words in it. None unless both could be had: without the
-    /// words nobody knows what is personal in it.
-    async fn picture_of(&self, at: Point, obs: &Observation, pid: i32) -> Option<Picture> {
+    /// To leave out all but the windows of `app` at a place, among `windows`:
+    /// what else it has open was not looked at.
+    fn only(&self, windows: &[AppWindow], app: &AppInfo, at: Point) -> (AppInfo, LeaveOut) {
+        let there: Vec<u64> = windows.iter().filter(|w| w.app.pid == app.pid && w.frame.contains(at)).map(|w| w.id).take(1).collect();
+        (app.clone(), Arc::new(move |w: &AppWindow| !there.contains(&w.id)))
+    }
+
+    /// To leave out all but the app in front, and of a browser the windows
+    /// behind, which may show a page that is kept private. Menus stay.
+    fn front(&self, obs: &Observation, app: AppInfo) -> (AppInfo, LeaveOut) {
+        let own = obs.windows.iter().filter(|w| w.app.pid == app.pid && is_browser(&w.app.id));
+        let behind: Vec<u64> = own.skip(1).map(|w| w.id).collect();
+        let pid = app.pid;
+        (app, Arc::new(move |w: &AppWindow| w.app.pid != pid || behind.contains(&w.id)))
+    }
+
+    /// The part of the screen around `at` and the words in it. None unless both
+    /// could be had: without the words nobody knows what is personal in it.
+    async fn picture_of(&self, at: Point, obs: &Observation, leave_out: LeaveOut) -> Option<Picture> {
         let screen = self.platform.screen()?;
         let part = Rect { x: at.x - AROUND.0 / 2.0, y: at.y - AROUND.1 / 2.0, w: AROUND.0, h: AROUND.1 };
-        // Another window of a browser may show a page that is kept private.
-        let mut windows = obs.windows.iter().filter(|w| w.app.pid == pid && is_browser(&w.app.id)).map(|w| w.id);
-        windows.next();
-        let behind: Vec<u64> = windows.collect();
-        let leave_out = move |w: &AppWindow| w.app.pid != pid || behind.contains(&w.id);
-        let frame = screen.capture_part(part, Arc::new(leave_out)).await.ok()?;
+        let frame = screen.capture_part(part, leave_out).await.ok()?;
+        // The picture is newer than what is known of the screen.
+        if !self.still_there(obs).await {
+            return None;
+        }
         let lines = screen.read_text(&frame).await.ok()?;
         let bounds = frame.bounds();
         let elements = obs.tree.iter().flat_map(|t| &t.elements).filter(|e| bounds.intersection(&e.frame).is_some()).cloned().collect();
         Some(Picture { frame, lines, elements })
+    }
+
+    /// Whether the app in front, and in a browser the page, is the one that
+    /// was looked at: another one may be private.
+    async fn still_there(&self, obs: &Observation) -> bool {
+        let Some(app) = obs.app() else { return false };
+        if self.platform.apps().frontmost().ok().is_none_or(|f| f.pid != app.pid) {
+            return false;
+        }
+        if !is_browser(&app.id) {
+            return true;
+        }
+        let Some(ax) = self.platform.accessibility() else { return false };
+        let page = |f: &FocusContext| f.document_url.clone().or_else(|| f.window_title.clone());
+        ax.focus_context().await.is_ok_and(|now| page(&now).is_some() && page(&now) == page(&obs.focus))
     }
 }
 
