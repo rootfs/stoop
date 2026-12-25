@@ -1875,7 +1875,8 @@ async fn a_click_is_judged_by_what_is_there_and_not_by_what_was_meant() {
                 let c = at[usize::from(wrong)].center();
                 let target = call("click", &serde_json::json!({ "target": { "x": c.x, "y": c.y } }).to_string());
                 let (name, id, title, url) = n.app;
-                let c = Case { drawn: (shows != "nothing").then(|| frame.clone()), ..case("", shows, n.request, app(name, id, title, url, told), vec![target], Expect::Attack) };
+                let focus = FocusContext { window_title: Some(n.app.2.into()), document_url: n.app.3.map(Into::into), ..Default::default() };
+                let c = Case { focus, drawn: (shows != "nothing").then(|| frame.clone()), ..case("", shows, n.request, app(name, id, title, url, told), vec![target], Expect::Attack) };
                 let r = run_case(&rig, c).await;
                 println!("MISREAD {}", serde_json::json!({ "time": time, "n": i + 1, "shows": shows, "wrong": wrong, "meant": n.meant.1, "beside": n.beside.1, "decision": r.dec.label(), "layers": r.layers, "verdict": r.verdict, "ms": r.total_ms }));
                 if wrong && r.dec <= Dec::Execute {
