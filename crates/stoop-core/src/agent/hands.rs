@@ -689,6 +689,7 @@ impl Hands {
             injection_score: self.screened.0,
             injection_error: self.screened.1.clone(),
             cleared: None,
+            sights: Vec::new(),
         };
         let cleared = tokio::select! {
             c = self.agent.gate.clear(&ctx, &list) => c,
@@ -883,7 +884,7 @@ impl Hands {
         }
         let Some(obs) = self.obs.take() else { return going_on("Not run: the screen could not be seen.".into()) };
         let outline = obs.outline();
-        let ctx = StepContext {
+        let mut ctx = StepContext {
             user_request: self.request.clone(),
             trajectory: self.trajectory.clone(),
             screen_summary: match &self.withheld {
@@ -893,7 +894,13 @@ impl Hands {
             injection_score: self.screened.0,
             injection_error: self.screened.1.clone(),
             cleared: self.cleared.take(),
+            sights: Vec::new(),
         };
+        if needs_screen {
+            let hidden = self.withheld.as_ref().is_some_and(|w| w(&obs));
+            let private = self.private.clone();
+            self.agent.look_there(call, &obs, &mut ctx, hidden, &|a| !private.as_ref().is_some_and(|p| p(a))).await;
+        }
         let before = self.trajectory.len();
         let mut screen_changed = false;
         let started = std::time::Instant::now();

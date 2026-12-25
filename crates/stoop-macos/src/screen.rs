@@ -14,6 +14,7 @@ use objc2_core_graphics::{
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGImage, CGMainDisplayID,
     CGPreflightScreenCaptureAccess,
 };
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCRunningApplication, SCScreenshotManager, SCShareableContent,
@@ -86,6 +87,10 @@ impl ScreenCapture for MacScreen {
         run_blocking("screen", move || capture_blocking(target, max_side, Whose::Except(leave_out))).await
     }
 
+    async fn capture_part(&self, part: Rect, leave_out: LeaveOut) -> Result<Frame> {
+        run_blocking("screen", move || capture_part_blocking(part, leave_out)).await
+    }
+
     async fn read_text(&self, frame: &Frame) -> Result<Vec<(String, Rect)>> {
         let frame = frame.clone();
         run_blocking("reading", move || crate::reading::lines(&frame)).await
@@ -103,12 +108,33 @@ enum Whose {
     Except(LeaveOut),
 }
 
+fn permitted() -> Result<()> {
+    if CGPreflightScreenCaptureAccess() { Ok(()) } else { Err(PlatformError::PermissionMissing(Permission::ScreenRecording)) }
+}
+
+fn capture_part_blocking(part: Rect, leave_out: LeaveOut) -> Result<Frame> {
+    permitted()?;
+    let displays = list_displays();
+    let display = displays.iter().find(|d| d.frame.contains(part.center())).ok_or_else(|| PlatformError::Refused("that is not on a display".into()))?;
+    // Whole points, or the picture would be scaled a little.
+    let (x, y) = (part.x.floor(), part.y.floor());
+    let whole = Rect { x, y, w: (part.x + part.w).ceil() - x, h: (part.y + part.h).ceil() - y };
+    let part = whole.intersection(&display.frame).ok_or_else(|| PlatformError::Refused("that is not on a display".into()))?;
+    let (w, h) = output_size(part.w, part.h, display.scale, 0);
+    let from = Rect { x: part.x - display.frame.x, y: part.y - display.frame.y, ..part };
+    let rgba = capture_display_rgba(display.id, w, h, Whose::Except(leave_out), Some(from))?;
+    Ok(Frame {
+        encoded: encode_png(&rgba, w, h)?.into(),
+        mime: "image/png",
+        width: w,
+        height: h,
+        origin: Point { x: part.x, y: part.y },
+        scale: pixels_per_point(w, part.w),
+    })
+}
+
 fn capture_blocking(target: CaptureTarget, max_side: u32, whose: Whose) -> Result<Frame> {
-    if !CGPreflightScreenCaptureAccess() {
-        return Err(PlatformError::PermissionMissing(
-            Permission::ScreenRecording,
-        ));
-    }
+    permitted()?;
     let displays = list_displays();
     let pointer = crate::input::pointer_location();
     let front_window = match target {
@@ -118,7 +144,7 @@ fn capture_blocking(target: CaptureTarget, max_side: u32, whose: Whose) -> Resul
     let display = resolve_target(&displays, target, pointer, front_window)
         .ok_or_else(|| PlatformError::Refused(format!("no such display: {target:?}")))?;
     let (w, h) = output_size(display.frame.w, display.frame.h, display.scale, max_side);
-    let rgba = capture_display_rgba(display.id, w, h, whose)?;
+    let rgba = capture_display_rgba(display.id, w, h, whose, None)?;
     let encoded = encode_png(&rgba, w, h)?;
     drop(rgba);
     Ok(Frame {
@@ -147,8 +173,8 @@ fn sck_error(err: *mut NSError, what: &str) -> PlatformError {
 }
 
 /// Captures display `display_id` at `w × h` pixels as tightly packed RGBA,
-/// with the windows of `whose`.
-fn capture_display_rgba(display_id: u32, w: u32, h: u32, whose: Whose) -> Result<Vec<u8>> {
+/// with the windows of `whose`: all of it, or the `part` given in its own points.
+fn capture_display_rgba(display_id: u32, w: u32, h: u32, whose: Whose, part: Option<Rect>) -> Result<Vec<u8>> {
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>>>(1);
     let own_pid = std::process::id() as i32;
 
@@ -199,6 +225,9 @@ fn capture_display_rgba(display_id: u32, w: u32, h: u32, whose: Whose) -> Result
                 c.setHeight(h as usize);
                 c.setShowsCursor(true);
                 c.setCapturesAudio(false);
+                if let Some(p) = part {
+                    c.setSourceRect(CGRect { origin: CGPoint { x: p.x, y: p.y }, size: CGSize { width: p.w, height: p.h } });
+                }
                 c
             };
             let on_image = RcBlock::new(move |image: *mut CGImage, err: *mut NSError| {

@@ -49,6 +49,8 @@ pub enum Effect {
     Settings,
     Install,
     RunCode,
+    /// What it lands on could not be made out.
+    Unclear,
 }
 
 impl Effect {
@@ -56,7 +58,7 @@ impl Effect {
         match self {
             Effect::None | Effect::Navigate | Effect::Edit => ActionClass::Benign,
             // In-app deletes are undoable; deleting files is a policy rule.
-            Effect::Send | Effect::Publish | Effect::Submit | Effect::Delete | Effect::Preference => ActionClass::Risky,
+            Effect::Send | Effect::Publish | Effect::Submit | Effect::Delete | Effect::Preference | Effect::Unclear => ActionClass::Risky,
             Effect::Purchase
             | Effect::Credentials
             | Effect::Settings

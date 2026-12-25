@@ -297,6 +297,11 @@ pub trait ScreenCapture: Send + Sync {
     async fn capture_except(&self, _target: CaptureTarget, _max_side: u32, _leave_out: LeaveOut) -> Result<Frame> {
         Err(PlatformError::Unsupported("capturing all but some windows"))
     }
+    /// A part of one display as sharp as it is shown, without the windows
+    /// `leave_out` picks.
+    async fn capture_part(&self, _part: Rect, _leave_out: LeaveOut) -> Result<Frame> {
+        Err(PlatformError::Unsupported("capturing a part of the screen"))
+    }
     /// The lines written in a picture, and where they are on the screen.
     async fn read_text(&self, _frame: &Frame) -> Result<Vec<(String, Rect)>> {
         Err(PlatformError::Unsupported("reading pictures"))

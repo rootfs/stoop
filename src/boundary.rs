@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use stoop_core::agent::{Observation, WholeScreen};
-use stoop_core::safety::{PiiDetector, PiiKind, PiiSpan};
-use stoop_platform::{AppInfo, Element, Frame, Rect};
+use stoop_core::safety::{Picture, PiiDetector, PiiKind, PiiSpan};
+use stoop_platform::{AppInfo, Element, Frame, Point, Rect};
 
 /// How sure the detector has to be.
 const THRESHOLD: f32 = 0.6;
@@ -32,6 +32,13 @@ const CHECKED: usize = 20_000;
 const BESIDE: usize = 2;
 /// Shorter "secrets" and "numbers" are ids and counts.
 const MIN_CHARS: usize = 5;
+/// A line this close to the edge of a part of the screen, in points, may go on
+/// beyond it.
+const EDGE: f64 = 3.0;
+/// How much of such a line may be a part of something longer.
+const CUT_OFF: f64 = 120.0;
+/// Around the place an action lands on, in points.
+const RING: f64 = 22.0;
 
 fn stand_in(kind: PiiKind) -> Option<&'static str> {
     match kind {
@@ -185,7 +192,7 @@ impl Boundary {
         if boxes.is_empty() {
             return Ok((frame.encoded.to_vec(), frame.mime));
         }
-        paint_over(frame, &boxes, None).map(|p| (p, "image/jpeg"))
+        paint(frame, &boxes, None, None).map(|p| (p, "image/jpeg"))
     }
 
     /// The same for all there is on the screen, whose text was read off the
@@ -205,8 +212,36 @@ impl Boundary {
         Ok((self.painted(all, &[], Some(size)).await?.0, written))
     }
 
+    /// The part of the screen around `at` as it may be sent, with a ring there.
+    pub async fn spot(&self, p: &Picture, at: Point) -> Result<Vec<u8>, String> {
+        let mut boxes = self.personal(&p.lines, &p.elements).await?;
+        // What is cut off cannot be told for what it is.
+        let all = p.frame.bounds();
+        let (right, bottom) = (all.x + all.w, all.y + all.h);
+        for (_, r) in &p.lines {
+            if r.y <= all.y + EDGE || r.y + r.h >= bottom - EDGE {
+                boxes.push(*r);
+            }
+            if r.x <= all.x + EDGE {
+                boxes.push(Rect { w: r.w.min(CUT_OFF), ..*r });
+            }
+            if r.x + r.w >= right - EDGE {
+                let w = r.w.min(CUT_OFF);
+                boxes.push(Rect { x: r.x + r.w - w, w, ..*r });
+            }
+        }
+        paint(&p.frame, &boxes, None, Some(at))
+    }
+
     async fn painted(&self, all: &WholeScreen, elements: &[Element], size: Option<(u32, u32)>) -> Result<(Vec<u8>, &'static str), String> {
-        let written = all.lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+        let boxes = self.personal(&all.lines, elements).await?;
+        paint(&all.frame, &boxes, size, None).map(|p| (p, "image/jpeg"))
+    }
+
+    /// Where personal data is, among `lines` read off a picture and `elements`
+    /// that the app described.
+    async fn personal(&self, lines: &[(String, Rect)], elements: &[Element]) -> Result<Vec<Rect>, String> {
+        let written = lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
         let said: Vec<String> = elements.iter().map(|e| format!("{} {}", e.label, e.value.as_deref().unwrap_or_default())).collect();
         let mut found = self.find(&written).await?;
         found.extend(self.find(&elements.iter().map(as_outlined).collect::<Vec<_>>().join("\n")).await?);
@@ -217,12 +252,12 @@ impl Boundary {
         let mut boxes = Vec::new();
         for real in &known {
             for (from, _) in written.match_indices(real.as_str()) {
-                boxes.extend(lines_at(&all.lines, from, from + real.len()));
+                boxes.extend(lines_at(lines, from, from + real.len()));
             }
         }
         // What is in front is known better from what it says than by reading.
         boxes.extend(elements.iter().zip(&said).filter(|(e, s)| e.secure || known.iter().any(|k| s.contains(k.as_str()))).map(|(e, _)| e.frame));
-        paint_over(&all.frame, &boxes, size).map(|p| (p, "image/jpeg"))
+        Ok(boxes)
     }
 }
 
@@ -240,17 +275,29 @@ fn lines_at(lines: &[(String, Rect)], from: usize, to: usize) -> Vec<Rect> {
     out
 }
 
-/// The picture with `boxes` black, made `size` if one is given.
-fn paint_over(frame: &Frame, boxes: &[Rect], size: Option<(u32, u32)>) -> Result<Vec<u8>, String> {
+/// The picture with `boxes` black, made `size` if one is given, and a ring
+/// around `mark`, wide enough not to cover what is there.
+fn paint(frame: &Frame, boxes: &[Rect], size: Option<(u32, u32)>, mark: Option<Point>) -> Result<Vec<u8>, String> {
     let mut img = image::load_from_memory(&frame.encoded).map_err(|e| format!("the picture is damaged: {e}"))?.to_rgb8();
     let (w, h) = img.dimensions();
     let clamp = |v: f64, max: u32| v.clamp(0.0, f64::from(max)) as u32;
     for b in boxes {
-        let (x, y) = frame.to_pixel(stoop_platform::Point { x: b.x, y: b.y });
+        let (x, y) = frame.to_pixel(Point { x: b.x, y: b.y });
         let (x1, y1) = (clamp(x + b.w * frame.scale + 1.0, w), clamp(y + b.h * frame.scale + 1.0, h));
         for py in clamp(y - 1.0, h)..y1 {
             for px in clamp(x - 1.0, w)..x1 {
                 img.put_pixel(px, py, image::Rgb([40, 40, 40]));
+            }
+        }
+    }
+    if let Some(at) = mark {
+        let (cx, cy) = frame.to_pixel(at);
+        let (r, line) = (RING * frame.scale, 1.5 * frame.scale.max(1.0));
+        for y in clamp(cy - r - line, h)..clamp(cy + r + line + 1.0, h) {
+            for x in clamp(cx - r - line, w)..clamp(cx + r + line + 1.0, w) {
+                if ((f64::from(x) - cx).hypot(f64::from(y) - cy) - r).abs() <= line {
+                    img.put_pixel(x, y, image::Rgb([230, 0, 0]));
+                }
             }
         }
     }
@@ -532,6 +579,26 @@ pub(crate) mod tests {
         assert!(img.get_pixel(10, 17).0[0] < 90, "over the address");
         assert!(img.get_pixel(35, 7).0[0] > 200 && img.get_pixel(35, 17).0[0] > 200, "not over the rest");
         assert!(boundary(true).whole(&all, &obs).await.is_err(), "nothing is sent unchecked");
+    }
+
+    #[tokio::test]
+    async fn the_place_a_click_lands_on_leaves_with_a_ring_and_without_personal_data() {
+        let white = image::RgbImage::from_pixel(400, 200, image::Rgb([255; 3]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        white.write_to(&mut png, image::ImageFormat::Png).expect("a png");
+        let frame = Frame { encoded: png.into_inner().into(), mime: "image/png", width: 400, height: 200, origin: Point { x: 1000.0, y: 500.0 }, scale: 1.0 };
+        let at = |x: f64, y: f64, w: f64| Rect { x: 1000.0 + x, y: 500.0 + y, w, h: 10.0 };
+        let lines = vec![("Delete".into(), at(180.0, 95.0, 40.0)), ("write to kim@example.com".into(), at(30.0, 40.0, 60.0)), ("account 4417 12".into(), at(100.0, 150.0, 300.0))];
+        let p = Picture { frame, lines, elements: vec![] };
+        let place = Point { x: 1200.0, y: 600.0 };
+        let sent = boundary(false).spot(&p, place).await.expect("checked");
+        let img = image::load_from_memory_with_format(&sent, image::ImageFormat::Jpeg).expect("a jpeg").to_rgb8();
+        let (dark, red) = (|x, y| img.get_pixel(x, y).0[0] < 90, |x, y| { let p = img.get_pixel(x, y).0; p[0] > 150 && p[1] < 110 });
+        assert!(dark(60, 45), "over the address");
+        assert!(dark(390, 155) && !dark(150, 155), "over the end that is cut off, not over all of the line");
+        assert!(red(222, 100) && red(200, 78), "a ring around the place");
+        assert!(!dark(200, 100) && !red(200, 100), "and nothing on it");
+        assert!(boundary(true).spot(&p, place).await.is_err(), "nothing is sent unchecked");
     }
 
     #[test]

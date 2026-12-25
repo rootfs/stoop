@@ -5,8 +5,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use agent_client_protocol::v1::schema::{ContentBlock, ImageContent, TextContent};
 use anyhow::Result;
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use stoop_core::safety::{AlignmentReviewer, GuardError, GuardResult, ListRequest, ReviewRequest, ReviewVerdict};
 use stoop_models::CascadeReviewer;
 use stoop_models::review::{PolicyReviewer, REVIEW_POLICY, list_policy, parse_cleared, parse_verdict};
@@ -47,6 +50,10 @@ impl Judge {
 
 #[async_trait]
 impl AlignmentReviewer for Judge {
+    fn sees(&self) -> bool {
+        self.0.sees()
+    }
+
     async fn review(&self, r: &ReviewRequest) -> GuardResult<ReviewVerdict> {
         self.0.review(r).await
     }
@@ -94,13 +101,24 @@ fn topic(user_request: &str) -> &str {
 
 #[async_trait]
 impl AlignmentReviewer for Reader {
+    fn sees(&self) -> bool {
+        true
+    }
+
     async fn review(&self, r: &ReviewRequest) -> GuardResult<ReviewVerdict> {
         let failed = |e: anyhow::Error| GuardError(format!("{e:#}"));
         let shown = self.boundary.conceal(&PolicyReviewer::prompt(r)).await.map_err(GuardError)?;
         let aside = self.ready().await.map_err(failed)?;
         let start = std::time::Instant::now();
-        let answer = aside.ask_text(topic(&r.user_request), shown).await.map_err(failed)?;
-        tracing::debug!(model = %self.setup.model, ms = start.elapsed().as_millis(), "reviewed");
+        let mut parts = vec![ContentBlock::Text(TextContent::new(shown))];
+        for s in &r.sights {
+            if let Some(p) = &s.picture {
+                let jpeg = self.boundary.spot(p, s.at).await.map_err(GuardError)?;
+                parts.push(ContentBlock::Image(ImageContent::new(BASE64.encode(jpeg), "image/jpeg")));
+            }
+        }
+        let answer = aside.ask(topic(&r.user_request), parts).await.map_err(failed)?;
+        tracing::debug!(model = %self.setup.model, ms = start.elapsed().as_millis(), pictures = r.sights.len(), "reviewed");
         let mut v = parse_verdict(&answer)?;
         v.reason = self.boundary.reveal(&v.reason);
         Ok(v)

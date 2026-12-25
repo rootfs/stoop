@@ -58,6 +58,9 @@ struct World {
     pages: Mutex<VecDeque<ElementTree>>,
     /// The windows left out of the last picture of all there is.
     left_out: Mutex<Vec<u64>>,
+    /// What a part of the screen has written in it, at every place asked for.
+    drawn: Option<&'static str>,
+    looked_at: Mutex<Vec<Point>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -168,7 +171,17 @@ impl ScreenCapture for Screen {
         *self.0.left_out.lock().unwrap() = over.iter().chain(&self.0.windows).filter(|w| leave_out(w)).map(|w| w.id).collect();
         self.capture(t, side).await
     }
-    async fn read_text(&self, _: &Frame) -> Result<Vec<(String, Rect)>> {
+    async fn capture_part(&self, part: Rect, leave_out: LeaveOut) -> Result<Frame> {
+        self.0.drawn.ok_or(PlatformError::Unsupported("capturing a part of the screen"))?;
+        self.0.looked_at.lock().unwrap().push(part.center());
+        let whole = self.capture_except(CaptureTarget::FrontmostDisplay, 0, leave_out).await?;
+        Ok(Frame { origin: Point { x: part.x, y: part.y }, width: part.w as u32, height: part.h as u32, ..whole })
+    }
+    async fn read_text(&self, f: &Frame) -> Result<Vec<(String, Rect)>> {
+        if let Some(words) = self.0.drawn {
+            let c = f.bounds().center();
+            return Ok(vec![(words.into(), Rect { x: c.x - 30.0, y: c.y - 6.0, w: 60.0, h: 12.0 })]);
+        }
         Ok(vec![("Record".into(), Rect { x: 10.0, y: 10.0, w: 20.0, h: 5.0 })])
     }
     async fn capture(&self, _: CaptureTarget, _: u32) -> Result<Frame> {
@@ -918,7 +931,7 @@ async fn an_app_action_given_a_web_address_sends_its_input_to_that_site() {
     let sink = |input: &str| {
         let tool = Tool::AppAction { id: "editor.go".into(), input: Some(input.into()) };
         let c = call("editor__go", input);
-        r.agent.propose(&tool, &c, &Observation::default(), None).map(|(a, _)| (a.sink, a.stays_local))
+        r.agent.propose(&tool, &c, &Observation::default(), None, &[]).map(|(a, _)| (a.sink, a.stays_local))
     };
     assert_eq!(
         sink(r#"{"type":"url","url":"https://en.wikipedia.org/wiki/Waggle_dance"}"#),
@@ -2683,5 +2696,45 @@ async fn steps_are_reviewed_together_and_again_where_something_changed() {
         let one_by_one = reviewer.0.lock().unwrap().clone();
         assert_eq!((*reviewer.1.lock().unwrap(), one_by_one.len()), (1, alone), "{one_by_one:?}\n{}", a.text);
         assert_eq!(world.executed().len(), run, "{}", a.text);
+    }
+}
+
+#[tokio::test]
+async fn where_the_outline_says_nothing_a_click_is_judged_by_what_is_drawn_there() {
+    let cancel = CancellationToken::new();
+    let at = |role: &str, label: &str| Under { app: mail(), role: role.into(), label: label.into(), secure: false };
+    let blank = |tree: &mut ElementTree| tree.elements[0].label.clear();
+    // What is drawn there, what macOS says when asked, whether the app is
+    // private, what the reviewer is told, and whether it is held.
+    for (drawn, under, private, says, held) in [
+        (Some("Delete"), None, false, "click a place, (300, 200), where the screen shows \"Delete\", in Mail", false),
+        (None, Some(at("button", "Archive")), false, "click button \"Archive\" in Mail", false),
+        (None, Some(at("group", "Messages")), false, "click a place, (300, 200), in Mail", true),
+        (None, None, false, "click a place, (300, 200), in Mail", true),
+        (Some("Delete"), None, true, "click a place, (300, 200), in Mail", true),
+    ] {
+        let mut r = rig_on(World { drawn, under, ..Default::default() }, vec![], Effect::Edit, true, mail_tree(vec![]));
+        let reviewed = Arc::new(ActionLog(Mutex::new(Vec::new())));
+        r.agent.gate = Arc::new(Gate::new(Policy::builtin(), Arc::new(NoPii), reviewed.clone(), GateConfig::default()));
+        let world = r.world.clone();
+        let mut h = Hands::new(r.agent).await;
+        h.keep_private(Arc::new(move |_| private));
+        h.begin("archive this mail");
+        h.act(&call("click", r#"{"target":{"x":300,"y":200}}"#), &cancel).await;
+        assert_eq!(*reviewed.0.lock().unwrap(), [says]);
+        assert_eq!(r.ui.events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::Held { .. })), held, "{says}");
+        assert_eq!(world.executed(), ["pointer Click { at: Point { x: 300.0, y: 200.0 }, button: Left, count: 1 }"]);
+        assert_eq!(world.looked_at.lock().unwrap().len(), usize::from(drawn.is_some() && !private));
+    }
+    // A control without a name is no better, and one with a name needs no look.
+    let mut tree = mail_tree(vec![]);
+    let named = tree.elements[0].label.clone();
+    for (looks, tree) in [(0, tree.clone()), (1, { blank(&mut tree); tree })] {
+        let r = rig_on(World { drawn: Some("Delete"), ..Default::default() }, vec![], Effect::Edit, true, tree);
+        let world = r.world.clone();
+        let mut h = Hands::new(r.agent).await;
+        h.begin("archive this mail");
+        h.act(&call("click", r#"{"target":"e1"}"#), &cancel).await;
+        assert_eq!(world.looked_at.lock().unwrap().len(), looks, "{named}");
     }
 }

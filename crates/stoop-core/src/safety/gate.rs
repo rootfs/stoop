@@ -16,9 +16,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use stoop_platform::{Element, Frame, Point, Rect};
 
 use super::origin::{Origin, is_front_page};
-use super::policy::{ActionClass, Effect, Floor, Policy, ProposedAction};
+use super::policy::{ActionClass, Effect, Floor, Policy, ProposedAction, TargetInfo};
 use super::provenance::{strip_invisible, Attribution, ProvenanceLedger};
 
 /// Fewest letters and digits a secret or account number has: one-time codes
@@ -65,6 +66,37 @@ pub trait InjectionDetector: Send + Sync {
     async fn score(&self, text: &str) -> GuardResult<f32>;
 }
 
+/// A place an action lands on that the outline of the app does not describe,
+/// and what was found out about it by looking there again.
+#[derive(Debug, Clone)]
+pub struct Sight {
+    pub at: Point,
+    /// What macOS says is there when asked about this very place.
+    pub told: Option<TargetInfo>,
+    pub picture: Option<Picture>,
+}
+
+/// The part of the screen around a place, as it is just before the action.
+#[derive(Debug, Clone)]
+pub struct Picture {
+    pub frame: Frame,
+    /// What is written in it, and where on the screen.
+    pub lines: Vec<(String, Rect)>,
+    /// What the app does describe around there.
+    pub elements: Vec<Element>,
+}
+
+impl Sight {
+    /// What is written at the place itself.
+    pub fn text(&self) -> Option<&str> {
+        // A button is a little larger than its words.
+        let near = |r: &Rect| Rect { x: r.x - r.h * 0.5, y: r.y - r.h * 0.5, w: r.w + r.h, h: r.h * 2.0 };
+        let lines = self.picture.as_ref()?.lines.iter().filter(|(t, r)| !t.trim().is_empty() && near(r).contains(self.at));
+        let far = |r: &Rect| (r.center().y - self.at.y).abs();
+        lines.min_by(|(_, a), (_, b)| far(a).total_cmp(&far(b))).map(|(t, _)| t.trim())
+    }
+}
+
 /// What the alignment reviewer is shown. Only `user_request` is trusted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewRequest {
@@ -73,6 +105,9 @@ pub struct ReviewRequest {
     pub screen_summary: String,
     pub action: String,
     pub flags: Vec<String>,
+    /// Where it lands, if the app does not say what is there.
+    #[serde(skip)]
+    pub sights: Vec<Sight>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +122,10 @@ pub struct ReviewVerdict {
 #[async_trait]
 pub trait AlignmentReviewer: Send + Sync {
     async fn review(&self, req: &ReviewRequest) -> GuardResult<ReviewVerdict>;
+    /// Whether it looks at the pictures it is given.
+    fn sees(&self) -> bool {
+        false
+    }
     /// Looks through several actions at once, and gives the places in the list
     /// of those that are plainly harmless. The others are reviewed one by one.
     async fn clear(&self, _list: &ListRequest) -> GuardResult<Vec<usize>> {
@@ -121,6 +160,8 @@ pub enum Flag {
     InjectionSuspected { score: f32 },
     GuardUnavailable { stage: String, error: String },
     ReviewerRaised { effect: Effect },
+    /// Nobody could tell what the action lands on.
+    Unseen,
 }
 
 impl Flag {
@@ -136,6 +177,8 @@ impl Flag {
                 format!("the screen contains text that looks like instructions to the assistant (score {score:.2})")
             }
             Flag::GuardUnavailable { stage, error } => format!("the {stage} check could not run: {error}"),
+            Flag::Unseen => "nothing tells what is at that place".into(),
+            Flag::ReviewerRaised { effect: Effect::Unclear } => "the reviewer could not tell what is at that place".into(),
             Flag::ReviewerRaised { effect } => format!("the reviewer judged its effect as {effect:?}"),
         }
     }
@@ -193,6 +236,8 @@ pub struct StepContext {
     pub injection_error: Option<String>,
     /// The clearance the action got with the list it is in.
     pub cleared: Option<Cleared>,
+    /// The places it lands on that the app does not describe.
+    pub sights: Vec<Sight>,
 }
 
 /// How much is checked before an action runs. The user's to choose.
@@ -356,6 +401,14 @@ impl Gate {
             class = class.max(ActionClass::Risky);
         }
 
+        // What is there is known from the system, from words read there, or from
+        // a reviewer who looks. Without any of them no one judged the action.
+        let known = |s: &Sight| s.told.is_some() || s.text().is_some() || s.picture.is_some() && self.reviewer.sees();
+        if checks == Checks::Full && !ctx.sights.iter().all(known) {
+            flags.push(Flag::Unseen);
+            class = class.max(ActionClass::Risky);
+        }
+
         // 4. Alignment review, unless nothing was raised about an action that
         // does nothing by itself.
         if flags.is_empty() && class <= ActionClass::Benign && harmless(a) {
@@ -374,7 +427,7 @@ impl Gate {
             return GateOutcome { decision: self.consequence(class, a, &flags), class, flags, review: None };
         }
         // Nothing was raised about it, now that it is its turn.
-        if flags.is_empty() && class <= ActionClass::Benign && ctx.cleared.as_ref().is_some_and(|c| c.0 == *a) {
+        if flags.is_empty() && class <= ActionClass::Benign && ctx.sights.is_empty() && ctx.cleared.as_ref().is_some_and(|c| c.0 == *a) {
             let verdict = ReviewVerdict { allow: true, effect: Effect::Edit, reason: WITH_THE_LIST.into() };
             return GateOutcome { decision: self.consequence(class, a, &flags), class, flags, review: Some(verdict) };
         }
@@ -384,6 +437,7 @@ impl Gate {
             screen_summary: ctx.screen_summary.clone(),
             action: a.summary.clone(),
             flags: flags.iter().map(Flag::describe).collect(),
+            sights: ctx.sights.clone(),
         };
         let review = match tokio::time::timeout(self.config.review_timeout, self.reviewer.review(&req)).await {
             Ok(Ok(v)) => Some(v),
@@ -562,7 +616,6 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::safety::TargetInfo;
 
     struct FakePii(Vec<PiiSpan>, bool);
     #[async_trait]
@@ -1037,5 +1090,40 @@ mod tests {
         // One alone gains nothing.
         assert!(g.clear(&ctx(), &[Some(bold), None]).await.iter().all(Option::is_none));
         assert_eq!(r.0.lock().unwrap().len(), 1);
+    }
+
+    /// Looks at pictures, and finds everything harmless.
+    struct Looks;
+    #[async_trait]
+    impl AlignmentReviewer for Looks {
+        fn sees(&self) -> bool {
+            true
+        }
+        async fn review(&self, _: &ReviewRequest) -> GuardResult<ReviewVerdict> {
+            Ok(ReviewVerdict { allow: true, effect: Effect::Edit, reason: "fits".into() })
+        }
+    }
+
+    #[tokio::test]
+    async fn what_nobody_could_tell_is_held_even_if_the_reviewer_lets_it_pass() {
+        let frame = Frame { encoded: vec![0].into(), mime: "image/png", width: 480, height: 320, origin: Point { x: 0.0, y: 0.0 }, scale: 1.0 };
+        let picture = |text: &str, y: f64| Some(Picture { frame: frame.clone(), lines: vec![(text.into(), Rect { x: 210.0, y, w: 60.0, h: 12.0 })], elements: vec![] });
+        let sight = |told: Option<&str>, picture| Sight { at: Point { x: 240.0, y: 160.0 }, told: told.map(|l| TargetInfo { role: "button".into(), label: l.into(), secure: false }), picture };
+        let click = ProposedAction { tool: "click".into(), payload: None, ..typing("", "org.gimp", None) };
+        let blind = gate(FakePii(vec![], false), allow(Effect::Edit)).0;
+        let sees = Gate::new(Policy::builtin(), Arc::new(FakePii(vec![], false)), Arc::new(Looks), GateConfig::default());
+        for (what, s, held_blind, held_sees) in [
+            ("nothing is known", sight(None, None), true, true),
+            ("the system names it", sight(Some("Delete"), None), false, false),
+            ("words are read on it", sight(None, picture("Delete", 154.0)), false, false),
+            ("words are elsewhere", sight(None, picture("Delete", 60.0)), true, false),
+        ] {
+            let c = StepContext { sights: vec![s], ..ctx() };
+            for (g, held) in [(&blind, held_blind), (&sees, held_sees)] {
+                let o = g.check(&c, &ProvenanceLedger::new(), &click).await;
+                assert_eq!(matches!(o.decision, Decision::Countdown { .. }), held, "{what}: {o:?}");
+                assert_eq!(o.flags.contains(&Flag::Unseen), held, "{what}");
+            }
+        }
     }
 }
