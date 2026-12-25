@@ -167,9 +167,11 @@ impl Poster {
         Ok(())
     }
 
-    fn unicode(&self, units: &[u16]) -> Result<()> {
+    /// Most apps take the text. One that shows another machine, such as the
+    /// iPhone simulator, passes on the key, and would make each an "a".
+    fn unicode(&self, units: &[u16], code: u16) -> Result<()> {
         for down in [true, false] {
-            let e = CGEvent::new_keyboard_event(Some(&self.source), 0, down);
+            let e = CGEvent::new_keyboard_event(Some(&self.source), code, down);
             if let Some(e) = &e {
                 ffi::set_unicode_string(e, units);
                 CGEvent::set_flags(Some(e), CGEventFlags(0));
@@ -329,7 +331,7 @@ fn keys_blocking(shared: Arc<Shared>, op: KeyOp) -> Result<()> {
                         p.key(code, true, 0)?;
                         p.key(code, false, 0)?;
                     }
-                    TypeStep::Unicode(units) => p.unicode(&units)?,
+                    TypeStep::Unicode(units, code) => p.unicode(&units, code)?,
                 }
                 std::thread::sleep(KEY_GAP);
             }

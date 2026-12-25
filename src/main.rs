@@ -90,6 +90,22 @@ enum Command {
         #[command(flatten)]
         choices: Choices,
     },
+    /// Let your iPhone ask, with the Stoop app on it. Until you press Ctrl-C,
+    /// phones that you let in can have this Mac do things. What is risky waits
+    /// for a tap on the phone.
+    Phone {
+        /// Show the code that lets in one more phone.
+        #[arg(long)]
+        pair: bool,
+        /// First forget every phone that was let in.
+        #[arg(long)]
+        forget: bool,
+        /// The address to be reached at, such as the one of a private network.
+        #[arg(long, value_name = "IP:PORT", default_value_t = std::net::SocketAddr::from(([0, 0, 0, 0], stoop::phone::PORT)))]
+        listen: std::net::SocketAddr,
+        #[command(flatten)]
+        choices: Choices,
+    },
     /// Record a demo: a synthetic user asks, by voice and through a virtual
     /// microphone, for a tutorial in Keynote about a page in a Chrome Guest
     /// window. Only those two windows and both voices are recorded.
@@ -199,7 +215,48 @@ async fn run(command: Command) -> Result<()> {
         }
         Command::Ask { request, picture, choices } => ask(&request.join(" "), picture.as_deref(), configured(choices)?).await,
         Command::Talk { choices } => converse(configured(choices)?).await,
+        Command::Phone { pair, forget, listen, choices } => serve_phone(pair, forget, listen, configured(choices)?).await,
     }
+}
+
+async fn serve_phone(pair: bool, forget: bool, listen: std::net::SocketAddr, mut config: Config) -> Result<()> {
+    if config.safety == Checks::Off {
+        eprintln!("Safety checks are off. For a phone they are on.");
+        config.safety = Checks::Full;
+    }
+    let known = stoop::phone::Known::in_folder(stoop::config::folder()?)?;
+    if forget {
+        known.forget_all()?;
+        eprintln!("Every phone is forgotten.");
+    }
+    if let Some(missing) = permissions::missing_summary() {
+        eprintln!("Stoop can't yet use {missing}. Run `stoop permissions` to allow it.");
+    }
+    let (stack, boundary) = prepare(&config).await?;
+    let platform = stack.platform.clone();
+    let mouth = stoop::phone::Mouth { tts: Arc::new(stack.speech.speaking.clone()), voice: stoop_app::talk::voice(&config.voice, &config.voice_style) };
+    let watch = Arc::new(stoop::doing::Watch::default());
+    let assistant = Arc::new(Assistant::new(stack, config, boundary).watched(watch.clone()));
+    assistant.warm_up(platform.clone()).await?;
+    let stop = assistant.clone();
+    let worker = stoop::phone::Worker {
+        brain: assistant.clone(),
+        helpers: Arc::new(move || !watch.at_work().is_empty()),
+        stop_helpers: Arc::new(move || stop.stop_helpers()),
+    };
+    let first = known.names().is_empty();
+    let door = stoop::phone::open(known, listen, worker, Some(mouth), platform).await?;
+    if pair || first {
+        let link = door.invite();
+        println!("{}\nPoint the camera of your iPhone at this, with the Stoop app installed. It lets in one phone and is good for 5 minutes.\nAnyone who has it can use this Mac, so do not share it. As a link:\n{link}\n", stoop::phone::square(&link)?);
+    } else {
+        println!("Let in: {}. For one more: stoop phone --pair", door.known.names().join(", "));
+    }
+    println!("Waiting for the phone at {}. Ctrl-C ends it.", door.at);
+    tokio::signal::ctrl_c().await?;
+    drop(door);
+    farewell(&assistant);
+    Ok(())
 }
 
 async fn assistant(config: Config) -> Result<(stack::Stack, Assistant)> {

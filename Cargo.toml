@@ -37,7 +37,8 @@ categories = ["command-line-utilities", "accessibility", "multimedia::audio"]
 agent-client-protocol = { version = "5.10.0", features = ["process"] }
 anyhow = "1.0.105"
 async-trait = "0.1.92"
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum-server = { version = "0.9", default-features = false, features = ["tls-rustls"] }
 base64 = "0.22"
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "7.0.0"
@@ -58,6 +59,11 @@ stoop-core = { version = "0.1.0", path = "crates/stoop-core" }
 stoop-models = { version = "0.1.0", path = "crates/stoop-models" }
 stoop-platform = { version = "0.1.0", path = "crates/stoop-platform" }
 stoop-speech = { version = "0.1.0", path = "crates/stoop-speech" }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+if-addrs = { version = "0.16.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
+qrcode = { version = "0.15", default-features = false }
+async-stream = "0.3.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -84,6 +90,7 @@ opt-level = 3
 [dev-dependencies]
 tokio = { version = "1.55.0", features = ["test-util"] }
 stoop-guard = { version = "0.1.0", path = "crates/stoop-guard" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 
 [package.metadata.packager]
 product-name = "Stoop"

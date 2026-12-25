@@ -115,6 +115,22 @@ Choose the level in the menu:
 At every level passwords are never typed, and touching the mouse or keyboard stops it. Copilot's other MCP servers run
 outside this gate; each use is announced.
 
+## From your iPhone
+
+The app in [ios](ios) asks your Mac from your iPhone, by voice or by typing, also about a screenshot: *Ask Stoop* is in the share sheet and in
+Shortcuts, so the Action button can take a screenshot and listen for your question. The Mac does the work. The app cannot tap in other iPhone apps;
+Apple does not let any app do that.
+
+1. Build it with Xcode, signed with your own Apple account: `brew install xcodegen && cd ios && xcodegen && open Stoop.xcodeproj`. With a free account,
+   first change `STOOP_ID` and `STOOP_GROUP` in `ios/project.yml` to names of your own.
+2. On the Mac, run `stoop phone`, and point the iPhone's camera at the code it shows.
+
+- **The Mac listens only while `stoop phone` runs**, and only to phones you let in. The connection is encrypted, and the phone knows your Mac by its
+  certificate. For use away from home, put both in a private network such as [Tailscale](https://tailscale.com); never open the port to the internet.
+- **Risky actions wait for you to allow them** on the phone, with Face ID. Paying still needs Touch ID on the Mac. Stoop goes on while you use other apps, and
+  sends a notification when it needs you; if you close it or the connection is lost, the work stops.
+- What you say is turned into words on the iPhone, and the answers come in the voice of your Mac. Pictures go to your Mac, which hides the personal data it finds before Copilot sees them.
+
 ## Configure and build
 
 Settings are in `~/Library/Application Support/Stoop/config.toml`: model, voice, privacy, safety. See
