@@ -127,7 +127,8 @@ Apple does not let any app do that.
 
 - **The Mac listens only while `stoop phone` runs**, and only to phones you let in. The connection is encrypted, and the phone knows your Mac by its
   certificate. For use away from home, put both in a private network such as [Tailscale](https://tailscale.com); never open the port to the internet.
-- **Risky actions wait for you to allow them** on the phone, with Face ID. Paying still needs Touch ID on the Mac. If the phone goes away, the work stops.
+- **Risky actions wait for you to allow them** on the phone, with Face ID. Paying still needs Touch ID on the Mac. Stoop goes on while you use other apps, and
+  sends a notification when it needs you; if you close it or the connection is lost, the work stops.
 - What you say is turned into words on the iPhone, and the answers come in the voice of your Mac. Pictures go to your Mac, which hides the personal data it finds before Copilot sees them.
 
 ## Configure and build

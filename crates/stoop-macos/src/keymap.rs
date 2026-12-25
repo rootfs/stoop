@@ -216,8 +216,17 @@ fn truncate(s: &str, max: usize) -> String {
 pub(crate) enum TypeStep {
     /// A virtual key press (Return, Tab).
     Key(u16),
-    /// UTF-16 units delivered through `CGEventKeyboardSetUnicodeString`.
-    Unicode(Vec<u16>),
+    /// UTF-16 units delivered through `CGEventKeyboardSetUnicodeString`, and
+    /// the key they are on.
+    Unicode(Vec<u16>, u16),
+}
+
+/// Where a character is on a US keyboard. The first key for one that is not.
+fn place(c: char) -> u16 {
+    const SHIFTED: &str = "!@#$%^&*()_+{}|:\"<>?~";
+    const PLAIN: &str = "1234567890-=[]\\;',./`";
+    let below = SHIFTED.chars().zip(PLAIN.chars()).find_map(|(s, p)| (s == c).then_some(p));
+    char_key_code(below.unwrap_or(c)).unwrap_or(0)
 }
 
 /// Splits text into typing steps: one step per character, newlines and tabs
@@ -234,7 +243,7 @@ pub(crate) fn text_steps(text: &str) -> Vec<TypeStep> {
             c if c.is_control() => {}
             c => {
                 let mut buf = [0u16; 2];
-                out.push(TypeStep::Unicode(c.encode_utf16(&mut buf).to_vec()));
+                out.push(TypeStep::Unicode(c.encode_utf16(&mut buf).to_vec(), place(c)));
             }
         }
         prev_cr = c == '\r';
@@ -268,6 +277,14 @@ mod tests {
     }
 
     #[test]
+    fn text_is_typed_on_the_keys_it_is_on() {
+        let at = |t: &str| text_steps(t).into_iter().map(|s| match s { TypeStep::Unicode(_, at) => at, TypeStep::Key(k) => k }).collect::<Vec<_>>();
+        assert_eq!(at("zZ/?"), [0x06, 0x06, 0x2C, 0x2C]);
+        assert_eq!(at("_\"|~"), [0x1B, 0x27, 0x2A, 0x32]);
+        assert_eq!(at("é好"), [0, 0]);
+    }
+
+    #[test]
     fn rejects_malformed_chords() {
         assert!(chord(&[]).is_err());
         assert!(chord(&["cmd"]).is_err());
@@ -293,12 +310,12 @@ mod tests {
         assert_eq!(
             steps,
             vec![
-                TypeStep::Unicode(vec![b'a' as u16]),
+                TypeStep::Unicode(vec![b'a' as u16], 0x00),
                 TypeStep::Key(KEY_RETURN),
-                TypeStep::Unicode(vec![b'b' as u16]),
+                TypeStep::Unicode(vec![b'b' as u16], 0x0B),
                 TypeStep::Key(KEY_TAB),
-                TypeStep::Unicode(vec![b'c' as u16]),
-                TypeStep::Unicode(vec![0xD83D, 0xDE00]),
+                TypeStep::Unicode(vec![b'c' as u16], 0x08),
+                TypeStep::Unicode(vec![0xD83D, 0xDE00], 0),
             ]
         );
         assert_eq!(text_steps("x\ry"), text_steps("x\ny"));

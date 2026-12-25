@@ -34,6 +34,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
+        UIBackgroundModes: [audio]
         StoopGroup: $(STOOP_GROUP)
         CFBundleURLTypes: [{ CFBundleURLName: pair, CFBundleURLSchemes: [stoop] }]
         NSMicrophoneUsageDescription: Stoop listens while you ask. Your voice is turned into words on this iPhone.

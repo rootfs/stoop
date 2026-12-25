@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 
 @main
 struct StoopApp: App {
@@ -46,12 +47,10 @@ struct RootView: View {
             Text("\(i.hosts.first ?? "")\n\nWhat you ask and the pictures you send go to this Mac, and from there to GitHub Copilot. Only connect to a Mac of your own.")
         }
         .onChange(of: phase) {
-            // Nobody could see what it does, or allow it.
-            if phase == .background {
-                voice.stop()
-                conversation.stop()
-            }
+            conversation.inFront = phase == .active
+            if phase == .background, voice.listening { voice.stop() }
         }
+        .onChange(of: conversation.working) { voice.stayAwake(conversation.working) }
     }
 
     #if DEBUG
@@ -76,6 +75,7 @@ struct RootView: View {
         do {
             trouble = nil
             try await conversation.pair(i)
+            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
         } catch {
             trouble = error.localizedDescription
         }

@@ -1,5 +1,6 @@
 import LocalAuthentication
 import SwiftUI
+import UserNotifications
 
 struct Entry: Identifiable, Equatable {
     enum Who { case you, stoop, note }
@@ -23,6 +24,8 @@ final class Conversation {
     /// Whether the answers are wanted aloud, and who says them.
     var aloud: () -> Bool = { false }
     var onVoice: (String, Data?) -> Void = { _, _ in }
+    /// Otherwise what waits to be allowed is told in a notification.
+    var inFront = true
     private var turn: Task<Void, Never>?
     private var number = 0
 
@@ -52,6 +55,13 @@ final class Conversation {
 
     func stop() { turn?.cancel() }
 
+    /// To allow it they have to come here: a notification can be tapped by anyone.
+    private func notify(_ id: Int, _ what: String) {
+        let c = UNMutableNotificationContent()
+        (c.title, c.body, c.sound) = ("Allow this on your Mac?", what, .default)
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "\(id)", content: c, trigger: nil))
+    }
+
     private func end(_ why: String?) {
         if let why { note(why) }
         (working, doing, risk) = (false, nil, nil)
@@ -64,8 +74,12 @@ final class Conversation {
         case .voice(let s, let sound): onVoice(s, sound)
         case .doing(let d): doing = d
         case .blocked(let why): note("Blocked: \(why)")
-        case .allow(let id, let what): risk = Risk(id: id, what: what)
-        case .settled(let id): if risk?.id == id { risk = nil }
+        case .allow(let id, let what):
+            risk = Risk(id: id, what: what)
+            if !inFront { notify(id, what) }
+        case .settled(let id):
+            if risk?.id == id { risk = nil }
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["\(id)"])
         case .stopped(let why): end(why)
         case .done: end(nil)
         }

@@ -246,6 +246,7 @@ impl AgentUi for Screen {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, answer) = oneshot::channel();
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner).insert(id, tx);
+        tracing::info!("waiting for the phone to allow it");
         self.tell(json!({ "allow": { "id": id, "what": summary, "seconds": TAP.as_secs() } }));
         let allowed = tokio::select! {
             a = tokio::time::timeout(TAP, answer) => matches!(a, Ok(Ok(true))),

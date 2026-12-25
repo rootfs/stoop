@@ -117,5 +117,13 @@ final class Tests: XCTestCase {
         var again: [Told] = []
         for try await t in Line.ask(mac, "hello", picture: nil) { again.append(t) }
         XCTAssertEqual(again, [.said("hello"), .done])
+        // It is looked for at all its addresses at once.
+        var many = mac
+        many.hosts = ["127.0.0.1", "localhost", "127.0.0.1", "localhost"]
+        var lost = 0
+        for _ in 0..<60 {
+            do { for try await _ in Line.ask(many, "hello", picture: nil) {} } catch { lost += 1 }
+        }
+        XCTAssertEqual(lost, 0)
     }
 }

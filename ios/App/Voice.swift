@@ -22,6 +22,7 @@ final class Voice: NSObject {
     /// The phone's own voice, for when the Mac has none.
     private let mouth = AVSpeechSynthesizer()
     private var player: AVAudioPlayer?
+    private var still: AVAudioPlayer?
     private var sounds: [(String, Data?)] = []
     private let engine = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -116,6 +117,30 @@ final class Voice: NSObject {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
+    /// iOS lets an app go on behind others only while it has sound. So while
+    /// the Mac works, there is some, too quiet to be heard.
+    func stayAwake(_ yes: Bool) {
+        guard yes else {
+            still?.stop()
+            still = nil
+            return
+        }
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: .mixWithOthers)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        let zeros = 8000
+        var wav = Data("RIFF".utf8)
+        func add(_ n: Int, _ bytes: Int) { wav.append(contentsOf: (0..<bytes).map { UInt8(truncatingIfNeeded: n >> (8 * $0)) }) }
+        add(36 + zeros * 2, 4)
+        wav.append(Data("WAVEfmt ".utf8))
+        for (n, bytes) in [(16, 4), (1, 2), (1, 2), (8000, 4), (16000, 4), (2, 2), (16, 2)] { add(n, bytes) }
+        wav.append(Data("data".utf8))
+        add(zeros * 2, 4)
+        wav.append(Data(count: zeros * 2))
+        still = try? AVAudioPlayer(data: wav)
+        still?.numberOfLoops = -1
+        still?.play()
+    }
+
     private func hush() {
         sounds = []
         player?.stop()
@@ -135,6 +160,7 @@ final class Voice: NSObject {
         guard !sounds.isEmpty else { return }
         let (sentence, sound) = sounds.removeFirst()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: .duckOthers)
+        try? AVAudioSession.sharedInstance().setActive(true)
         if let sound, let p = try? AVAudioPlayer(data: sound) {
             p.delegate = self
             player = p

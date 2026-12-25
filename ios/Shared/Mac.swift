@@ -85,15 +85,18 @@ enum Trouble: LocalizedError, Equatable {
 /// nothing, not even the question.
 final class Line: NSObject, URLSessionDelegate {
     private let certificate: String
-    private lazy var session: URLSession = {
+    /// Made at once: several tasks use it from the start.
+    private var session = URLSession.shared
+
+    init(certificate: String) {
+        self.certificate = certificate
+        super.init()
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 15
         c.timeoutIntervalForResource = 3600
         c.waitsForConnectivity = false
-        return URLSession(configuration: c, delegate: self, delegateQueue: nil)
-    }()
-
-    init(certificate: String) { self.certificate = certificate }
+        session = URLSession(configuration: c, delegate: self, delegateQueue: nil)
+    }
 
     func close() { session.invalidateAndCancel() }
 
