@@ -112,6 +112,7 @@ async fn main() {
                 screen_summary: screen.into(),
                 action: action.into(),
                 flags: vec![],
+                sights: vec![],
             })
             .await;
         println!("[review] {name}: {v:?} in {} ms", ms(t));

@@ -6,6 +6,7 @@ pub mod hands;
 mod names;
 mod offscreen;
 pub mod observe;
+mod sight;
 pub mod steer;
 pub mod tools;
 
@@ -29,7 +30,7 @@ use crate::memory::{MemoryStore, recall_text};
 use crate::model::{ChatDelta, ChatModel, ChatRequest, Message, ModelError, Part, Role, ToolCall, ToolSpec, Usage};
 use crate::safety::{
     AuditEntry, AuditSink, Decision, Gate, GateOutcome, InjectionDetector, Origin, ProposedAction, ProvenanceLedger,
-    StepContext, TargetInfo,
+    Sight, StepContext, TargetInfo,
 };
 
 /// Progress the shell shows (the glow, the status line, the pointer halo).
@@ -501,6 +502,7 @@ impl Agent {
                 injection_score,
                 injection_error,
                 cleared: None,
+                sights: Vec::new(),
             };
             let mut text = String::new();
             let mut spoken = 0usize;
@@ -569,6 +571,8 @@ impl Agent {
                         return Outcome::Stopped(StopReason::Cancelled);
                     }
                 }
+                let mut ctx = ctx.clone();
+                self.look_there(&call, &obs, &mut ctx, false, &|_| true).await;
                 let r = self
                     .step(
                         &call,
@@ -927,7 +931,7 @@ is what you mean, make the click again and it will run.",
             Ok(o) => o,
             Err(why) => return StepResult::Continue(format!("Not run: {why}.")),
         };
-        let (mut action, plan) = match self.propose(&tool, call, obs, over.as_ref()) {
+        let (mut action, plan) = match self.propose(&tool, call, obs, over.as_ref(), &ctx.sights) {
             Ok(x) => x,
             Err(e) => return StepResult::Continue(e),
         };
@@ -954,6 +958,13 @@ is what you mean, make the click again and it will run.",
                 *blocks += 1;
                 self.ui.event(AgentEvent::Blocked { reason: reason.clone() });
                 self.record(&action, &outcome, None);
+                // It chose the place on a picture, and may have misread that.
+                if !ctx.sights.is_empty() && outcome.review.is_some() {
+                    return StepResult::Continue(format!(
+                        "BLOCKED by the safety gate: {reason}. What is at that place may not be what you took it for. If you meant something \
+else on the screen, look again and aim at that. If you did mean this, leave it, and tell the user what you were trying to do and why it was stopped."
+                    ));
+                }
                 return StepResult::Continue(outcome.agent_message().unwrap_or_default());
             }
             // Nobody is told of it in time to stop it.
@@ -1117,7 +1128,7 @@ and say in your report that it is still to be done."
             None => tools::parse(call),
         }
         .ok()?;
-        let (mut action, _) = self.propose(&tool, call, obs, None).ok()?;
+        let (mut action, _) = self.propose(&tool, call, obs, None, &[]).ok()?;
         self.describe_app_action(&tool, &mut action).await;
         Some(action)
     }
@@ -1135,7 +1146,14 @@ and say in your report that it is still to be done."
     /// place in the picture. Such a panel is never in front, so the outline
     /// of the app that is would name what lies under it instead.
     async fn over(&self, tool: &Tool, obs: &Observation) -> Result<Option<Under>, String> {
-        let Some(at) = aimed_at(tool).filter(|t| matches!(t, Target::Pixel { .. })).and_then(|t| obs.resolve(t).ok()) else { return Ok(None) };
+        match aimed_at(tool) {
+            Some(t) => self.over_at(t, obs).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn over_at(&self, target: Target, obs: &Observation) -> Result<Option<Under>, String> {
+        let Some(at) = Some(target).filter(|t| matches!(t, Target::Pixel { .. })).and_then(|t| obs.resolve(t).ok()) else { return Ok(None) };
         let told = match self.platform.accessibility() {
             Some(ax) => match ax.under(at).await {
                 Err(PlatformError::Refused(why)) => return Err(why),
@@ -1146,7 +1164,7 @@ and say in your report that it is still to be done."
         let apps = self.platform.apps();
         let found = told.or_else(|| {
             let panel = apps.overlays().ok()?.into_iter().find(|w| w.frame.contains(at))?;
-            Some(Under { app: panel.app, role: String::new(), label: String::new(), secure: false })
+            Some(Under { app: panel.app, role: String::new(), label: String::new(), secure: false, frame: None })
         });
         let Some(mut u) = found.filter(|u| obs.app().is_none_or(|f| f.pid != u.app.pid)) else { return Ok(None) };
         // A window can be switched to.
@@ -1161,7 +1179,7 @@ and say in your report that it is still to be done."
 
     /// Turns a tool call into the gate's view of it and an executable plan.
     /// `over` is what it aims at, if that is not in the app in front.
-    fn propose(&self, tool: &Tool, call: &ToolCall, obs: &Observation, over: Option<&Under>) -> Result<(ProposedAction, Vec<Exec>), String> {
+    fn propose(&self, tool: &Tool, call: &ToolCall, obs: &Observation, over: Option<&Under>, sights: &[Sight]) -> Result<(ProposedAction, Vec<Exec>), String> {
         // A pointer lands on whatever window is there. The agent acts only in
         // the app in front, whose outline it was shown, so a point on another
         // app's window is refused: the model switches to that app first.
@@ -1207,6 +1225,21 @@ and say in your report that it is still to be done."
         let info = |t: Target| -> (Option<TargetInfo>, String, Point) {
             let el = obs.element(t).or_else(|| obs.resolve(t).ok().and_then(|p| obs.element_at(p)));
             let p = obs.resolve(t).unwrap_or(Point { x: 0.0, y: 0.0 });
+            // The outline does not say what is there, but it was looked at.
+            if let Some(s) = sight::found(sights, p) {
+                let whose = match &s.elsewhere {
+                    Some(app) => format!(" in a window of {app}"),
+                    None if over.is_some() => " in a panel".into(),
+                    None => String::new(),
+                };
+                let place = format!("a place{whose}, ({:.0}, {:.0}),", p.x, p.y);
+                return match (&s.told, s.text().map(preview)) {
+                    (Some(t), _) => (Some(t.clone()), format!("{} \"{}\"", t.role, t.label), p),
+                    // A role of its own, so that no rule takes it for a field.
+                    (None, Some(text)) => (Some(TargetInfo { role: "other".into(), label: text.clone(), secure: false }), format!("{place} where the screen shows \"{text}\","), p),
+                    (None, None) => (None, place, p),
+                };
+            }
             if let Some(u) = over {
                 let what = if u.label.is_empty() { format!("a place in a panel, ({:.0}, {:.0}),", p.x, p.y) } else { format!("{} \"{}\"", u.role, u.label) };
                 return (Some(TargetInfo { role: u.role.clone(), label: u.label.clone(), secure: u.secure }), what, p);

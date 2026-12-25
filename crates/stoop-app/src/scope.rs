@@ -141,6 +141,13 @@ impl ScreenCapture for ScopedScreen {
         let scope = self.apps.scope.clone();
         self.inner.capture_except(target, max_side, Arc::new(move |w| !scope.allows(&w.app) || leave_out(w))).await
     }
+    async fn capture_part(&self, part: Rect, leave_out: LeaveOut) -> Result<Frame> {
+        if !self.apps.scope.allows(&self.apps.frontmost()?) {
+            return Err(self.apps.outside());
+        }
+        let scope = self.apps.scope.clone();
+        self.inner.capture_part(part, Arc::new(move |w| !scope.allows(&w.app) || leave_out(w))).await
+    }
     async fn read_text(&self, frame: &Frame) -> Result<Vec<(String, Rect)>> {
         self.inner.read_text(frame).await
     }

@@ -517,7 +517,7 @@ fn named(el: &AXUIElement, app: AppInfo, native: &str, subrole: Option<&str>) ->
         .find_map(|a| string_attr(el, a).filter(|t| !t.trim().is_empty()))
         .map(|t| clean_text(&t, LABEL_MAX))
         .unwrap_or_default();
-    Under { app, role: neutral_role(native, subrole).to_owned(), label, secure: is_secure(native, subrole) }
+    Under { app, role: neutral_role(native, subrole).to_owned(), label, secure: is_secure(native, subrole), frame: element_frame(el) }
 }
 
 /// The open dialogs of every app on the screen.

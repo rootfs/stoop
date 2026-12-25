@@ -92,6 +92,9 @@ tokio = { version = "1.55.0", features = ["test-util"] }
 stoop-guard = { version = "0.1.0", path = "crates/stoop-guard" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+stoop-macos = { version = "0.1.0", path = "crates/stoop-macos" }
+
 [package.metadata.packager]
 product-name = "Stoop"
 identifier = "app.stoop"

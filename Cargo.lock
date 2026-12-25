@@ -4443,6 +4443,7 @@ dependencies = [
  "stoop-app",
  "stoop-core",
  "stoop-guard",
+ "stoop-macos",
  "stoop-models",
  "stoop-platform",
  "stoop-speech",
