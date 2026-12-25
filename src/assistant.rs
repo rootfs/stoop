@@ -392,7 +392,7 @@ impl Assistant {
         let words = match job.request {
             Request::News if self.crew.has_news() => NEWS.to_owned(),
             Request::News => String::new(),
-            Request::Text(ref mut t) => std::mem::take(t),
+            Request::Text(ref mut t) | Request::Pictured(ref mut t, _) => std::mem::take(t),
             Request::Spoken(ref mut s) => tokio::select! {
                 t = &mut s.transcript => t.unwrap_or_default(),
                 () = job.cancel.cancelled() => return Ok(Outcome::Stopped(StopReason::Cancelled)),
@@ -415,6 +415,10 @@ impl Assistant {
         let mut asked_for = if news { parts.hands.request().await } else { words.clone() };
         let mut reports = self.crew.news();
         let mut ended = parts.hands.begin(&asked_for, job.platform.clone(), job.user_speaking.clone(), job.cancel.clone()).await;
+        let mut picture = match job.request {
+            Request::Pictured(_, ref p) => Some(parts.hands.given(p.clone()).await.map_err(|e| anyhow::anyhow!("the picture could not be checked for personal data, so it was not sent: {e}"))?),
+            _ => None,
+        };
         let mut next = words;
         let mut acted = false;
         let mut spoke = std::time::Instant::now();
@@ -439,11 +443,15 @@ impl Assistant {
             let text = text.map_err(|e| anyhow::anyhow!("what you said could not be checked for personal data: {e}"))?;
             // Helpers' reports are the brain's own words. With names and places
             // hidden in them it could not go on with them.
-            let text = format!("{}{text}", note.text);
+            let mut text = format!("{}{text}", note.text);
+            let sent = picture.take().map(|(p, about)| {
+                text.push_str(&about);
+                p
+            });
             let asked = std::time::Instant::now();
             let mut first = true;
             self.shorter.heard("User", &text);
-            let (mut events, turn) = parts.brain.prompt(text);
+            let (mut events, turn) = parts.brain.prompt_with(text, sent);
             let mut sentences = SentenceSplitter::new();
             // Words since the last action: while it talks, more from the
             // user has to stop it; while it works, it can take more in.

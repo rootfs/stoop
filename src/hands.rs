@@ -31,13 +31,13 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use stoop_app::speech::Speech;
 use stoop_core::agent::{UNTRUSTED_NOTE, says_and_shows, Agent, AgentEvent, AgentUi, CountdownEnd, Hands, Observation, Outcome, Went};
 use stoop_core::model::ToolCall;
-use stoop_platform::Platform;
+use stoop_platform::{Frame, Platform};
 
 use crate::boundary::Boundary;
 use crate::crew::Crew;
 use crate::told::Told;
 use crate::doing::{Watch, describe};
-use crate::brain;
+use crate::{brain, given};
 
 /// The server's name; the CLI calls its tools `mac-click` and so on.
 pub const NAME: &str = "stoop";
@@ -531,6 +531,15 @@ added to its job.",
         let told = self.0.boundary.conceal(words).await.unwrap_or_default();
         self.0.job.lock().unwrap_or_else(PoisonError::into_inner).added.send_replace(told);
         self.0.hands.lock().await.also(words);
+    }
+
+    /// A picture the user gave as it may be sent, and what the brain is told
+    /// of it. If it cannot be checked, neither.
+    pub async fn given(&self, picture: Frame) -> Result<(Vec<u8>, String), String> {
+        let size = given::sent_size(&picture);
+        let all = self.0.hands.lock().await.read_given(picture).await.map_err(|e| e.to_string())?;
+        let (sent, written) = self.0.boundary.given(&all, size).await?;
+        Ok((sent, given::note(&written)))
     }
 
     pub async fn serve(&self) -> Result<Served> {

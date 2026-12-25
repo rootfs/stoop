@@ -12,6 +12,7 @@ pub mod brain;
 pub mod config;
 pub mod crew;
 pub mod doing;
+pub mod given;
 pub mod hands;
 pub mod judge;
 pub mod level;

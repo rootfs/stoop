@@ -83,6 +83,10 @@ enum Command {
     /// The same by typing. Without a request, until end of input.
     Ask {
         request: Vec<String>,
+        /// Ask about this picture, a PNG or JPEG, such as a screenshot of your
+        /// phone. Personal data found in it is painted over before it is sent.
+        #[arg(long, value_name = "FILE", requires = "request")]
+        picture: Option<std::path::PathBuf>,
         #[command(flatten)]
         choices: Choices,
     },
@@ -129,7 +133,13 @@ fn main() -> Result<()> {
                 stoop::notice::ask_in_terminal()?;
             }
             // The voice of macOS needs the main thread to itself.
-            let work = std::thread::spawn(|| tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(c)));
+            let work = std::thread::spawn(|| {
+                let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+                let done = runtime.block_on(run(c));
+                // It may still wait for a line in the terminal.
+                runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+                done
+            });
             stoop_app::speech::main_loop(|| work.is_finished());
             work.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
         }
@@ -187,7 +197,7 @@ async fn run(command: Command) -> Result<()> {
             });
             demo::run(demo::DemoArgs { name: "Stoop", stack, viewer: Arc::new(viewer), max_minutes, out, url, burn_captions, brain }).await
         }
-        Command::Ask { request, choices } => ask(&request.join(" "), configured(choices)?).await,
+        Command::Ask { request, picture, choices } => ask(&request.join(" "), picture.as_deref(), configured(choices)?).await,
         Command::Talk { choices } => converse(configured(choices)?).await,
     }
 }
@@ -207,7 +217,11 @@ fn farewell(a: &Assistant) {
     }
 }
 
-async fn ask(first: &str, config: Config) -> Result<()> {
+async fn ask(first: &str, picture: Option<&std::path::Path>, config: Config) -> Result<()> {
+    let mut picture = match picture {
+        Some(p) => Some(stoop::given::upright(&std::fs::read(p).with_context(|| format!("reading {}", p.display()))?)?),
+        None => None,
+    };
     let (stack, assistant) = assistant(config).await?;
     let platform = stack.platform;
     let input = Arc::new(Input::stdin());
@@ -232,7 +246,11 @@ async fn ask(first: &str, config: Config) -> Result<()> {
         let cancel = CancellationToken::new();
         let (_steer, steer) = mpsc::unbounded_channel();
         let silent = tokio::sync::watch::channel(false).1;
-        let job = Job { request: Request::Text(words), steer, cancel: cancel.clone(), went_on: Arc::default(), user_speaking: silent, platform: platform.clone(), ui: ui.clone() };
+        let request = match picture.take() {
+            Some(p) => Request::Pictured(words, p),
+            None => Request::Text(words),
+        };
+        let job = Job { request, steer, cancel: cancel.clone(), went_on: Arc::default(), user_speaking: silent, platform: platform.clone(), ui: ui.clone() };
         let running = assistant.run(job);
         tokio::pin!(running);
         let outcome = tokio::select! {
